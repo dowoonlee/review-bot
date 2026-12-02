@@ -274,3 +274,55 @@ struct PRNumberBadge: View {
             .accessibilityLabel("PR 번호 \(number)")
     }
 }
+
+extension PostMode {
+    var tint: Color {
+        switch self {
+        case .auto: .accentColor
+        case .changes: .purple
+        case .draft: .orange
+        }
+    }
+}
+
+/// 게시 모드 3단 선택. 도구 막대·메뉴바·설정이 같은 것을 쓴다.
+/// 자리가 좁은 도구 막대·메뉴바는 드롭다운(`compact`), 설정은 한눈에 보이는 세그먼트다.
+struct PostModePicker: View {
+    @Environment(BotStore.self) private var store
+    var compact = false
+
+    private var selection: Binding<PostMode> {
+        Binding(get: { store.postMode },
+                set: { mode in Task { await store.setPostMode(mode) } })
+    }
+
+    var body: some View {
+        if compact {
+            Menu {
+                Picker("게시 모드", selection: selection) {
+                    ForEach(PostMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } label: {
+                Text(store.postMode.label).foregroundStyle(store.postMode.tint)
+            }
+            .fixedSize()
+            .disabled(store.busy != nil)
+            .help(store.postMode.detail)
+        } else {
+            Picker("게시 모드", selection: selection) {
+                ForEach(PostMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            .disabled(store.busy != nil)
+            .help(store.postMode.detail)
+        }
+    }
+}

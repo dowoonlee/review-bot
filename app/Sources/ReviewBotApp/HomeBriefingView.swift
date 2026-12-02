@@ -26,9 +26,6 @@ struct HomeBriefingView: View {
                     }
                 }
                 Spacer()
-                Button { Task { await store.refreshStatus() } } label: {
-                    Label("새로고침", systemImage: "arrow.clockwise")
-                }.disabled(store.isRefreshingStatus)
             }
             if !store.homeSnapshotComplete && store.status != nil {
                 Label("일부 조회가 실패했습니다. 아래 내용은 확인 가능한 범위의 상태입니다.", systemImage: "exclamationmark.triangle")

@@ -49,6 +49,7 @@ struct DashboardView: View {
     @State private var didLandOnDraft = false
     @State private var expanded: Set<String> = []
     @State private var didSeedExpansion = false
+    @State private var clearing = false
 
     var body: some View {
         // 상태 바는 스플릿 뷰 바깥에 둔다. safeAreaInset 으로 얹으면 사이드바 목록의
@@ -133,20 +134,7 @@ struct DashboardView: View {
             Text("오늘 \(store.todaysRuns.count)건")
                 .f(.caption, digits: true).foregroundStyle(.secondary)
 
-            Toggle(isOn: Binding(
-                get: { store.autoPost },
-                set: { on in Task { await store.setAutoPost(on) } }
-            )) {
-                Text(store.autoPost ? "자동 게시" : "검토 후 게시")
-                    .f(.caption)
-                    .foregroundStyle(store.autoPost ? Color.accentColor : .orange)
-            }
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .disabled(store.busy != nil)
-            .help(store.autoPost
-                  ? "리뷰가 끝나면 바로 GitHub 에 올립니다"
-                  : "초안만 남깁니다 — 읽어 보고 직접 게시합니다")
+            PostModePicker(compact: true)
 
             Spacer()
 
@@ -173,23 +161,19 @@ struct DashboardView: View {
             } label: {
                 Label("새로고침", systemImage: "arrow.trianglehead.2.clockwise")
             }
+            // 새로고침은 여기 하나뿐이다 — 홈·리뷰 요청 화면도 이 버튼으로 다시 읽는다.
+            .disabled(store.isRefreshingStatus)
+            .help("리뷰 요청·이슈·봇 상태를 GitHub 에서 다시 읽습니다")
 
             Divider().frame(height: 14)
 
-            Button { prefs.smaller() } label: { Image(systemName: "textformat.size.smaller") }
-                .disabled(prefs.fontStep == 0)
-                .help("글자 작게 (⌘−)")
-            Button { prefs.bigger() } label: { Image(systemName: "textformat.size.larger") }
-                .disabled(prefs.fontStep == Prefs.steps.count - 1)
-                .help("글자 크게 (⌘+)")
+            // 글자 크기는 설정 화면과 ⌘+ / ⌘− 에 있다.
             Button { prefs.pinned.toggle() } label: {
                 Image(systemName: prefs.pinned ? "pin.fill" : "pin.slash")
             }
             .background(prefs.pinned ? Color.accentColor.opacity(0.25) : .clear,
                         in: RoundedRectangle(cornerRadius: 5))
             .help(prefs.pinned ? "항상 맨 위 — 켜짐 (⇧⌘T)" : "항상 맨 위에 두기 (⇧⌘T)")
-            Button { selection = .settings } label: { Image(systemName: "gearshape") }
-                .help("설정")
         }
         .buttonStyle(.bordered)
         .controlSize(.small)
@@ -255,8 +239,17 @@ struct DashboardView: View {
                                             Spacer()
                                             EventBadge(event: draft.event)
                                         }
-                                        Text("인라인 \(draft.inline ?? 0) · 본문 \(draft.demoted ?? 0)")
-                                            .f(.caption2).foregroundStyle(.secondary)
+                                        HStack(spacing: 6) {
+                                            Text("인라인 \(draft.inline ?? 0) · 본문 \(draft.demoted ?? 0)")
+                                                .f(.caption2).foregroundStyle(.secondary)
+                                            switch store.publishSlot(draft.repo, draft.number) {
+                                            case .publishing:
+                                                Text("게시 중").f(.caption2, .semibold).foregroundStyle(Color.accentColor)
+                                            case .waiting(let position):
+                                                Text("게시 대기 \(position)").f(.caption2, .semibold).foregroundStyle(.orange)
+                                            case nil: EmptyView()
+                                            }
+                                        }
                                     }
                                 }
                                 .contextMenu {
@@ -296,11 +289,40 @@ struct DashboardView: View {
             VStack(spacing: 4) {
                 navigationRow(.log) { Label("틱 로그", systemImage: "text.alignleft") }
                 navigationRow(.settings) { Label("설정 · 리뷰어와 도구", systemImage: "gearshape") }
+                clearHistoryRow
             }
             .padding(.horizontal, 10).padding(.vertical, 12)
         }
         .frame(maxHeight: .infinity)
         .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    /// 이력 전체 비우기. 화면을 옮기지 않는 동작이라 선택 표시는 없다.
+    private var clearHistoryRow: some View {
+        let idle = store.busy == nil && !store.runs.isEmpty
+        return Button { clearing = true } label: {
+            HStack {
+                Label("이력 비우기", systemImage: "trash")
+                Spacer()
+                if !store.runs.isEmpty {
+                    Text("\(store.runs.count)").f(.caption2, digits: true).foregroundStyle(.secondary)
+                }
+            }
+            .f(.callout)
+            .foregroundStyle(idle ? Color.primary : Color.secondary)
+            .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!idle)
+        .help("실행 기록을 전부 지웁니다. 하나씩 지우려면 목록에서 PR 이나 기록을 오른쪽 클릭하세요.")
+        .confirmationDialog("이력을 전부 지울까요?", isPresented: $clearing) {
+            Button("전체 삭제", role: .destructive) { Task { await store.forgetAll() } }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("실행 기록 \(store.runs.count)건이 사라집니다. GitHub 에 올라간 리뷰와 처리 지문은 그대로라, 지웠다고 다시 리뷰하지는 않습니다.")
+        }
     }
 
     private var urgentIssueCount: Int? {

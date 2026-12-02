@@ -29,17 +29,8 @@ struct MenuBarView: View {
             Text("review-bot").f(.body, .semibold)
             Text(store.health.label).f(.caption).foregroundStyle(store.health.color)
             Spacer()
-            Toggle(isOn: Binding(
-                get: { store.autoPost },
-                set: { on in Task { await store.setAutoPost(on) } }
-            )) {
-                Text(store.autoPost ? "자동 게시" : "검토 후")
-                    .f(.caption2)
-                    .foregroundStyle(store.autoPost ? Color.accentColor : .orange)
-            }
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .disabled(store.busy != nil)
+            PostModePicker(compact: true)
+                .controlSize(.small)
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
     }

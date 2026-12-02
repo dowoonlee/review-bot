@@ -542,6 +542,35 @@ class RejudgeTests(unittest.TestCase):
         self.prepare.assert_not_called()
         self.assertFalse(result['posted'])
 
+    def test_changes_only_mode_drafts_everything_but_request_changes(self):
+        self.cfg['post']['autoPost'] = 'changes'
+        self.stack.enter_context(mock.patch.object(store, 'DRAFTS', self.temp.name))
+        result = self.process()
+        self.assertEqual(result['event'], 'APPROVE')
+        self.assertFalse(result['posted'])
+        self.assertTrue(result['draft'])
+        self.post.assert_not_called()
+
+    def test_changes_only_mode_posts_request_changes(self):
+        self.cfg['post']['autoPost'] = 'changes'
+        # 판정이 예상과 달라 초안으로 빠지더라도 실제 state/drafts 에 쓰지 않게 한다.
+        self.stack.enter_context(mock.patch.object(store, 'DRAFTS', self.temp.name))
+        f = {'path': 'a.py', 'line': 1, 'severity': 'suggestion', 'title': 'bug', 'body': 'failure'}
+        self.snapshot['payload']['findings'] = [f]
+        checkpoints.save('o/r', 1, self.snapshot)
+        self.judge.return_value = {'event': 'REQUEST_CHANGES', 'reason': 'broken', 'placements': {},
+                                  'dispositions': {0: {'disposition': 'required', 'dispositionReason': 'confirmed data loss'}}}
+        result = self.process()
+        self.assertEqual(result['event'], 'REQUEST_CHANGES')
+        self.assertTrue(result['posted'])
+        self.assertEqual(self.post.call_count, 1)
+
+    def test_post_mode_prefers_dry_run(self):
+        self.assertEqual(config.post_mode({'post': {'dryRun': True, 'autoPost': 'changes'}}), 'draft')
+        self.assertEqual(config.post_mode({'post': {'dryRun': False, 'autoPost': 'changes'}}), 'changes')
+        self.assertEqual(config.post_mode({'post': {'dryRun': False}}), 'auto')
+        self.assertEqual(config.post_mode({}), 'draft')
+
     def test_changed_runtime_reuses_code_review_but_executes_and_rejudges(self):
         self.cfg['review']['runtime']['model'] = 'other'
         self.prepare.side_effect = None

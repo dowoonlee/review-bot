@@ -69,3 +69,44 @@ final class QueueRowTests: XCTestCase {
         XCTAssertTrue(ReviewQueueSection.visible(running: true, queue: []))
     }
 }
+
+final class PublishQueueTests: XCTestCase {
+    func testPublishesOneAtATimeInTheOrderPressed() {
+        var queue = PublishQueue()
+        XCTAssertTrue(queue.enqueue("o/r#1"))
+        XCTAssertTrue(queue.enqueue("o/r#2"))
+        XCTAssertTrue(queue.enqueue("o/r#3"))
+        XCTAssertEqual(queue.start(), "o/r#1")
+        XCTAssertNil(queue.start())             // 하나가 나가는 동안 다음 것을 꺼내지 않는다
+        XCTAssertEqual(queue.slot("o/r#1"), .publishing)
+        XCTAssertEqual(queue.slot("o/r#2"), .waiting(position: 1))
+        XCTAssertEqual(queue.slot("o/r#3"), .waiting(position: 2))
+        queue.finish()
+        XCTAssertEqual(queue.start(), "o/r#2")
+        XCTAssertEqual(queue.slot("o/r#3"), .waiting(position: 1))
+        XCTAssertNil(queue.slot("o/r#1"))
+    }
+
+    func testSameDraftIsNeverQueuedTwice() {
+        var queue = PublishQueue()
+        XCTAssertTrue(queue.enqueue("o/r#1"))
+        XCTAssertFalse(queue.enqueue("o/r#1"))
+        _ = queue.start()
+        XCTAssertFalse(queue.enqueue("o/r#1"))  // 나가는 중인 것도 다시 넣지 않는다
+        queue.finish()
+        XCTAssertTrue(queue.isEmpty)
+        XCTAssertTrue(queue.enqueue("o/r#1"))   // 끝난 뒤(실패 후 재시도)에는 다시 넣을 수 있다
+    }
+
+    func testOnlyWaitingDraftsCanBeCancelled() {
+        var queue = PublishQueue()
+        queue.enqueue("o/r#1")
+        queue.enqueue("o/r#2")
+        _ = queue.start()
+        XCTAssertFalse(queue.cancel("o/r#1"))
+        XCTAssertTrue(queue.cancel("o/r#2"))
+        XCTAssertNil(queue.slot("o/r#2"))
+        queue.finish()
+        XCTAssertNil(queue.start())
+    }
+}

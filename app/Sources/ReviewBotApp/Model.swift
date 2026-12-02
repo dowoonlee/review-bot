@@ -163,6 +163,8 @@ struct StatusSnapshot: Decodable, Sendable {
     var repos: [String]
     var repoDetails: [RepoDetail]?
     var dryRun: Bool
+    /// "auto" · "changes" · "draft". 예전 봇은 이 값을 주지 않는다 — 그때는 dryRun 으로 가른다.
+    var postMode: String?
     var maxPerTick: Int
     var paused: PausedInfo?
     var running: RunningInfo?
@@ -212,6 +214,52 @@ enum DraftGate {
         guard running, let c = current else { return false }
         return c.repo == repo && c.number == number
     }
+}
+
+/// 초안 게시 대기열. 게시는 한 번에 하나씩 나가고, 그동안 누른 것은 순서대로 기다린다.
+/// 앱 메모리에만 있다 — 앱을 끄면 기다리던 게시는 사라지고 초안은 그대로 남는다.
+struct PublishQueue: Equatable, Sendable {
+    enum Slot: Equatable, Sendable {
+        case publishing
+        case waiting(position: Int)     // 1부터
+    }
+
+    private(set) var active: String?
+    private(set) var waiting: [String] = []
+
+    static func key(_ repo: String, _ number: Int) -> String { "\(repo)#\(number)" }
+
+    var isEmpty: Bool { active == nil && waiting.isEmpty }
+
+    func slot(_ key: String) -> Slot? {
+        if active == key { return .publishing }
+        return waiting.firstIndex(of: key).map { .waiting(position: $0 + 1) }
+    }
+
+    /// 이미 나가는 중이거나 기다리는 것은 다시 넣지 않는다 — 같은 리뷰가 두 번 올라가면 안 된다.
+    @discardableResult
+    mutating func enqueue(_ key: String) -> Bool {
+        guard slot(key) == nil else { return false }
+        waiting.append(key)
+        return true
+    }
+
+    /// 기다리는 것만 뺄 수 있다. 이미 나가는 것은 되돌리지 못한다.
+    @discardableResult
+    mutating func cancel(_ key: String) -> Bool {
+        guard let index = waiting.firstIndex(of: key) else { return false }
+        waiting.remove(at: index)
+        return true
+    }
+
+    /// 맨 앞을 꺼내 "게시 중" 으로 올린다.
+    mutating func start() -> String? {
+        guard active == nil, !waiting.isEmpty else { return nil }
+        active = waiting.removeFirst()
+        return active
+    }
+
+    mutating func finish() { active = nil }
 }
 
 struct PendingPR: Decodable, Sendable, Identifiable {
@@ -667,5 +715,34 @@ struct AssignedIssue: Decodable, Sendable, Identifiable {
         if a.dueKey != b.dueKey { return a.dueKey < b.dueKey }
         if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt }
         return a.id < b.id
+    }
+}
+
+/// 리뷰가 끝났을 때 무엇을 바로 GitHub 에 올리는가.
+enum PostMode: String, CaseIterable, Identifiable, Sendable {
+    case auto, changes, draft
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: "자동 게시"
+        case .changes: "변경 요청만 게시"
+        case .draft: "검토 후 게시"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .auto: "리뷰가 끝나면 판정대로 바로 GitHub 에 올립니다"
+        case .changes: "변경 요청만 바로 올리고, 승인·코멘트는 초안으로 남깁니다"
+        case .draft: "초안만 남깁니다 — 읽어 보고 직접 게시합니다"
+        }
+    }
+
+    /// config.json 의 post.dryRun · post.autoPost 에서 모드를 읽는다. 끄는 쪽(dryRun)이 늘 이긴다.
+    static func from(dryRun: Bool, autoPost: String?) -> PostMode {
+        if dryRun { return .draft }
+        return autoPost == "changes" ? .changes : .auto
     }
 }

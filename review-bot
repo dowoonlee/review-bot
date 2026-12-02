@@ -736,7 +736,7 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
         return dict(result, skipped="검증 대기 — CI 상태 변화 없음")
     if not force and not cached and store.already_done(state, repo, number, sha,
                                         rcfg.get("rereviewOnNewCommits", True),
-                                        pcfg.get("dryRun", True),
+                                        cfg_mod.post_mode(cfg) != "auto",
                                         requested_at=result["requestedAt"]):
         return dict(result, skipped="이미 리뷰함")
 
@@ -1143,8 +1143,10 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
     patches = {f.get("filename"): f.get("patch") for f in files}
 
     # 사람이 방향을 정한 재리뷰는 자동 게시 모드여도 초안으로 남긴다 — 그 방향으로
-    # 나간다는 것을 게시 확인 창에서 한 번 더 보게 한다.
-    if pcfg.get("dryRun", True) or intent:
+    # 나간다는 것을 게시 확인 창에서 한 번 더 보게 한다. "변경 요청만 게시" 모드에서는
+    # 변경 요청이 아닌 판정(승인·코멘트)도 초안으로 남긴다.
+    mode = cfg_mod.post_mode(cfg)
+    if mode == "draft" or intent or (mode == "changes" and verdict["event"] != "REQUEST_CHANGES"):
         path = store.draft_path(repo, number)
         with open(path, "w", encoding="utf-8") as fp:
             fp.write("<!-- event: %s -->\n" % verdict["event"])
@@ -1584,13 +1586,16 @@ def cmd_interval(args, cfg):
     return 0
 
 
+MODE_LABELS = {"auto": "자동 게시", "changes": "변경 요청만 게시 (그 밖에는 초안)",
+               "draft": "검토 후 게시 (초안만)"}
+
+
 def cmd_mode(args, cfg):
-    """게시 모드 토글. 사람 검토를 거칠지 말지는 이 한 값이 정한다."""
+    """게시 모드 전환. 사람 검토를 거칠지 말지는 post.dryRun 과 post.autoPost 가 정한다."""
     path = args.config or os.path.join(cfg_mod.ROOT, "config.json")
     if not args.mode:
-        print("검토 후 게시 (초안만)" if cfg["post"].get("dryRun", True) else "자동 게시")
+        print(MODE_LABELS[cfg_mod.post_mode(cfg)])
         return 0
-    dry = (args.mode == "draft")
     raw = {}
     if os.path.exists(path):
         try:
@@ -1598,12 +1603,15 @@ def cmd_mode(args, cfg):
                 raw = json.load(f)
         except (ValueError, OSError) as e:
             raise SystemExit("config.json 을 읽지 못했습니다: %s" % e)
-    raw.setdefault("post", {})["dryRun"] = dry
+    post = raw.setdefault("post", {})
+    post["dryRun"] = (args.mode == "draft")
+    if args.mode != "draft":
+        post["autoPost"] = "changes" if args.mode == "changes" else "all"
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(raw, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
-    print("검토 후 게시 (초안만)" if dry else "자동 게시")
+    print(MODE_LABELS[args.mode])
     return 0
 
 
@@ -2441,6 +2449,7 @@ def status_payload(cfg, skip_details=False):
                  os.path.expanduser(e.get("localPath") or "/nonexistent"), ".git"))}
             for name, e in sorted((cfg.get("repos") or {}).items())],
         "dryRun": bool(cfg["post"].get("dryRun", True)),
+        "postMode": cfg_mod.post_mode(cfg),
         "maxPerTick": cfg["limits"].get("maxPerTick") or 2,
         "paused": _paused_info(),
         "running": _lock_info(),
@@ -2483,7 +2492,7 @@ def cmd_status(args, cfg):
             print("계정: (전역 gh 활성 계정 %s) → %s"
                   % (gh.active_account() or "?", ", ".join(sorted(repos))))
     print("감시 저장소: %s" % (", ".join(cfg.get("repos") or {}) or "(없음 — 아무것도 리뷰하지 않습니다)"))
-    print("게시 모드: %s" % ("dry-run (초안만)" if cfg["post"].get("dryRun", True) else "자동 게시"))
+    print("게시 모드: %s" % MODE_LABELS[cfg_mod.post_mode(cfg)])
     print("일시정지: %s" % ("예" if store.is_paused() else "아니오"))
     state = store.load()
     prs = []
@@ -2505,7 +2514,7 @@ def cmd_status(args, cfg):
             mark = '정리됨'
         elif rec.get("posted") is False:
             # 초안만 있는 기록. 게시 모드에서는 다음 틱이 다시 리뷰해서 게시한다.
-            mark = "◦ 초안만" if cfg["post"].get("dryRun", True) else "◦ 초안만 → 재리뷰"
+            mark = "◦ 초안만" if cfg_mod.post_mode(cfg) != "auto" else "◦ 초안만 → 재리뷰"
         else:
             mark = "✓ 리뷰함"
         print("  %-10s %s#%-6s %s" % (mark, p["repo"], p["number"], p["title"][:52]))
@@ -3286,8 +3295,9 @@ def main():
     iv.add_argument("minutes", nargs="?", type=float, help="틱 주기(분). 생략하면 조회")
     iv.set_defaults(fn=cmd_interval)
     md = sub.add_parser("mode")
-    md.add_argument("mode", nargs="?", choices=["auto", "draft"],
-                    help="auto=바로 게시, draft=초안만 남기고 사람이 게시")
+    md.add_argument("mode", nargs="?", choices=["auto", "changes", "draft"],
+                    help="auto=바로 게시, changes=변경 요청만 바로 게시(그 밖에는 초안), "
+                         "draft=초안만 남기고 사람이 게시")
     md.set_defaults(fn=cmd_mode)
     cp = sub.add_parser("cap")
     cp.add_argument("count", nargs="?", type=int,

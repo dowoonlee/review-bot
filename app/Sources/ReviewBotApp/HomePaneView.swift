@@ -58,12 +58,10 @@ struct HomePaneView: View {
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 4) {
-                    Text(store.autoPost ? "자동 게시" : "검토 후 게시")
+                    Text(store.postMode.label)
                         .f(.caption, .semibold)
                         .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(store.autoPost ? Color.accentColor.opacity(0.18)
-                                                   : Color.orange.opacity(0.18),
-                                    in: Capsule())
+                        .background(store.postMode.tint.opacity(0.18), in: Capsule())
                     Button("지금 틱") { Task { await store.tickNow() } }
                         .f(.caption).disabled(store.busy != nil || !live.isEmpty)
                 }

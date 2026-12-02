@@ -13,8 +13,6 @@ struct RequestsSyncStatus: View {
                     Text(store.isRefreshingStatus ? "리뷰 요청을 조회하고 있습니다" : "아직 조회하지 않았습니다")
                 }
                 Spacer()
-                Button("새로고침") { Task { await store.refreshStatus() } }
-                    .disabled(store.isRefreshingStatus)
             }
             .f(.caption).foregroundStyle(.secondary)
             if let error = store.statusError {
@@ -24,7 +22,7 @@ struct RequestsSyncStatus: View {
                 Text(error).f(.caption).foregroundStyle(.orange).textSelection(.enabled)
             }
             if !(store.status?.outgoingFailedAccounts ?? []).isEmpty {
-                Text("조회에 실패한 계정은 이전 결과가 있으면 유지합니다. 새로고침해 다시 확인하세요.")
+                Text("조회에 실패한 계정은 이전 결과가 있으면 유지합니다. 위쪽 막대의 새로고침으로 다시 확인하세요.")
                     .f(.caption).foregroundStyle(.secondary)
             }
         }

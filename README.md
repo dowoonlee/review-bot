@@ -294,6 +294,7 @@ python3 scripts/package-release.py
 |---|---|
 | `repos` 화이트리스트 | 비어 있으면 **아무것도 리뷰하지 않습니다**. 여기 없는 저장소는 건너뜁니다. |
 | `post.dryRun` | 기본 `true`. 게시하지 않고 `state/drafts/` 에 초안만 남깁니다. |
+| `post.autoPost` | 기본 `"all"`. `dryRun` 이 `false` 일 때 바로 올릴 범위 — `"changes"` 면 변경 요청만 올리고 나머지는 초안으로 남깁니다. |
 | `limits.maxPerTick` | 한 틱에 리뷰할 PR 상한 (기본 2). 사용량과 틱 시간의 고삐입니다. |
 | `post.maxFindingsPerPR` | 코멘트 폭탄 방지 (기본 15). 넘치면 요약으로 내려갑니다. |
 | `review.maxDiffLines` / `maxChangedFiles` | 기본 `0`(제한 없음). 양수로 설정한 경우만 큰 PR을 건너뜁니다. |
@@ -404,12 +405,13 @@ launchctl load ~/Library/LaunchAgents/com.review-bot.agent.plist
 
 ## 게시 모드
 
-리뷰 결과를 바로 올릴지, 사람이 읽고 올릴지는 `post.dryRun` 한 값이 정합니다.
-메뉴바 앱의 토글이나 `review-bot mode` 로 언제든 바꿉니다.
+리뷰 결과를 바로 올릴지, 사람이 읽고 올릴지는 `post.dryRun` 과 `post.autoPost` 가 정합니다.
+메뉴바 앱의 3단 선택이나 `review-bot mode` 로 언제든 바꿉니다.
 
 | 모드 | 하는 일 |
 |---|---|
 | `auto` (dryRun=false) | 리뷰가 끝나면 판정대로 바로 게시 |
+| `changes` (dryRun=false, autoPost=changes) | 판정이 변경 요청(`REQUEST_CHANGES`)일 때만 바로 게시 — 승인·코멘트는 초안으로 남김 |
 | `draft` (dryRun=true) | `state/drafts/` 에 초안만 남기고 멈춤 — 읽어 보고 직접 게시 |
 
 검토 후 게시는 이렇게 흐릅니다.
@@ -630,7 +632,7 @@ Apple Development. 그 뒤 `./build.sh` 를 다시 돌리면 그 신원을 알�
 
 | 명령 | 하는 일 |
 |---|---|
-| `review-bot mode [auto\|draft]` | 게시 모드 조회 · 전환. `draft` 면 초안만 남기고 사람이 게시 |
+| `review-bot mode [auto\|changes\|draft]` | 게시 모드 조회 · 전환. `changes` 면 변경 요청만 바로 게시, `draft` 면 초안만 남기고 사람이 게시 |
 | `review-bot drafts` | 게시를 기다리는 초안 목록 |
 | `review-bot drafts event owner/repo#123 APPROVE` | 초안의 리뷰 이벤트를 바꿈 (`APPROVE` / `COMMENT` / `REQUEST_CHANGES`). GitHub 에는 나가지 않음 |
 | `review-bot publish owner/repo#123` | 초안을 리뷰 없이 그대로 게시. `--dry-run` 으로 미리보기 |
@@ -837,8 +839,8 @@ review-bot forget --older-than 30                    # 30일 지난 것
 review-bot forget --all                              # 전부
 ```
 
-앱에서는 목록의 PR 이나 기록을 오른쪽 클릭하면 지웁니다. 설정 화면에 전체 비우기가
-있습니다.
+앱에서는 목록의 PR 이나 기록을 오른쪽 클릭하면 지웁니다. 전체 비우기는 왼쪽 메뉴 아래의
+“이력 비우기”에 있습니다.
 
 **지워도 처리 지문(`reviewed.json`)은 남습니다** — 이력을 지웠다고 그 PR 을 다시
 리뷰하지는 않습니다. 다시 리뷰하게 하려면 `--reset` 을 붙이세요 (비용이 듭니다).

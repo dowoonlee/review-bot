@@ -24,7 +24,7 @@ final class BotStore {
     var status: StatusSnapshot?
     var live: [LiveSession] = []
     var drafts: [DraftPayload] = []
-    var dryRunLocal: Bool?
+    var postModeLocal: PostMode?
     var current: CurrentRun?
     /// 봇이 바쁠 때 요청해 대기 중인 리뷰. 하던 PR 이 끝나면 앞에서부터 처리된다.
     var queue: [QueuedReview] = []
@@ -277,7 +277,9 @@ final class BotStore {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return }
         let post = obj["post"] as? [String: Any]
-        dryRunLocal = (post?["dryRun"] as? Bool) ?? dryRunLocal
+        // dryRun 이 없으면 봇의 기본값(true)과 같게 본다.
+        postModeLocal = PostMode.from(dryRun: (post?["dryRun"] as? Bool) ?? true,
+                                      autoPost: post?["autoPost"] as? String)
     }
 
     /// 게시를 기다리는 초안. 파일을 직접 읽는다 — 틱이 초안을 떨구면 바로 뜬다.
@@ -301,7 +303,7 @@ final class BotStore {
             seenDrafts = ids
             UserDefaults.standard.set(Array(ids), forKey: "seenDraftRevisions")
         }
-        guard !autoPost,
+        guard postMode != .auto,
               UserDefaults.standard.object(forKey: "notify") as? Bool ?? true else { return }
         for draft in DraftPayload.needingNotification(drafts, seen: seenDrafts ?? []) {
             Notifier.shared.post(
@@ -611,14 +613,17 @@ final class BotStore {
         return runs.filter { ($0.at ?? "").hasPrefix(prefix) }
     }
 
-    /// 자동 게시인가. status 를 아직 못 읽었으면 보수적으로 "검토 후" 로 본다.
-    var autoPost: Bool {
-        if let local = dryRunLocal { return !local }
-        return status.map { !$0.dryRun } ?? false
+    /// 게시 모드. status 를 아직 못 읽었으면 보수적으로 "검토 후" 로 본다.
+    var postMode: PostMode {
+        if let local = postModeLocal { return local }
+        guard let status else { return .draft }
+        return status.postMode.flatMap(PostMode.init(rawValue:))
+            ?? PostMode.from(dryRun: status.dryRun, autoPost: nil)
     }
 
-    func setAutoPost(_ on: Bool) async {
-        await run(["mode", on ? "auto" : "draft"], label: on ? "자동 게시로 전환" : "검토 후 게시로 전환")
+    func setPostMode(_ mode: PostMode) async {
+        guard mode != postMode else { return }
+        await run(["mode", mode.rawValue], label: "\(mode.label)로 전환")
     }
 
     func setInterval(minutes: Int) async {
@@ -703,12 +708,43 @@ final class BotStore {
     /// `review-bot` 의 PUBLISH_STALE — 초안 이후 새 커밋이 올라와 게시를 거절했다.
     static let publishStaleExit: Int32 = 3
 
-    /// 새 커밋 때문에 게시가 실패한 초안. 화면이 이것을 보고 다시 리뷰할지 묻는다.
-    var stalePublish: DraftPayload?
+    /// 새 커밋 때문에 게시가 실패한 초안("repo#number"). 화면이 이것을 보고 다시 리뷰할지 묻는다.
+    /// 대기열로 여러 건이 연달아 나가므로 하나가 아니라 모아 둔다.
+    var stalePublishes: Set<String> = []
 
-    func publish(_ draft: DraftPayload) async {
-        let result = await run(["publish", "\(draft.repo)#\(draft.number)"], label: "초안 게시")
-        if result?.code == Self.publishStaleExit { stalePublish = draft }
+    /// 게시 대기열. 한 건이 나가는 동안 누른 다른 초안은 여기서 차례를 기다린다.
+    private(set) var publishQueue = PublishQueue()
+    private var drainingPublishes = false
+
+    func publishSlot(_ repo: String, _ number: Int) -> PublishQueue.Slot? {
+        publishQueue.slot(PublishQueue.key(repo, number))
+    }
+
+    /// 게시를 예약한다. 쉬고 있으면 바로 나가고, 다른 게시나 명령이 도는 중이면 기다린다.
+    func publish(_ draft: DraftPayload) {
+        guard publishQueue.enqueue(PublishQueue.key(draft.repo, draft.number)) else { return }
+        guard !drainingPublishes else { return }
+        drainingPublishes = true
+        Task { await drainPublishes() }
+    }
+
+    func cancelPublish(_ repo: String, _ number: Int) {
+        publishQueue.cancel(PublishQueue.key(repo, number))
+    }
+
+    private func drainPublishes() async {
+        defer { drainingPublishes = false }
+        while true {
+            // 앱이 다른 명령을 돌리는 중이면 끝나기를 기다린다 — run 은 겹치면 그냥 버린다.
+            while busy != nil { try? await Task.sleep(for: .milliseconds(200)) }
+            guard let key = publishQueue.start() else { return }
+            // 기다리는 사이 초안이 정리됐으면 올릴 것이 없다.
+            if drafts.contains(where: { PublishQueue.key($0.repo, $0.number) == key }) {
+                let result = await run(["publish", key], label: "초안 게시")
+                if result?.code == Self.publishStaleExit { stalePublishes.insert(key) }
+            }
+            publishQueue.finish()
+        }
     }
 
 
@@ -748,8 +784,18 @@ final class BotStore {
 
     /// 이 PR 의 초안을 지금 건드리면 안 되는가. 봇이 다른 PR 을 보는 중이면 false 다.
     func draftLocked(_ repo: String, _ number: Int) -> Bool {
-        DraftGate.blocked(busy: busy != nil, running: health == .running,
-                          current: current, repo: repo, number: number)
+        // 게시를 기다리는 초안은 그대로 올라가야 한다 — 그 사이 방식을 바꾸거나 다시 리뷰하지 못하게 한다.
+        publishSlot(repo, number) != nil
+            || DraftGate.blocked(busy: busy != nil, running: health == .running,
+                                 current: current, repo: repo, number: number)
+    }
+
+    /// 게시 버튼만의 문턱. 앱이 다른 명령을 돌리는 중이어도 누를 수 있다 — 대기열에 들어간다.
+    /// 막는 것은 봇이 바로 이 PR 을 리뷰하는 중일 때와 이미 예약해 둔 때뿐이다.
+    func publishBlocked(_ repo: String, _ number: Int) -> Bool {
+        publishSlot(repo, number) != nil
+            || DraftGate.blocked(busy: false, running: health == .running,
+                                 current: current, repo: repo, number: number)
     }
 
     var health: Health {

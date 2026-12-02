@@ -39,7 +39,7 @@ def identity(meta, cfg, account):
                          ('lib/runtime.py', 'lib/validation.py', 'lib/obligations.py', 'lib/reviewer.py', 'review-bot',
                           'prompts/runtime.md'))
     post_cfg = {k: v for k, v in cfg.get('post', {}).items()
-                if k not in ('dryRun', 'polish', 'note', 'summaryComment')}
+                if k not in ('dryRun', 'autoPost', 'polish', 'note', 'summaryComment')}
     decision_key = digest({'review': review_key, 'runtime': runtime_key, 'post': post_cfg},
                           ('lib/policy.py', 'prompts/verdict.md'))
     return {'head': meta.get('headRefOid'), 'base': meta.get('baseRefOid'),

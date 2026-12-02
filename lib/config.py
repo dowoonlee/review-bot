@@ -118,6 +118,9 @@ DEFAULTS = {
     "post": {
         # true 면 게시하지 않고 state/drafts/ 에만 남긴다.
         "dryRun": True,
+        # dryRun 이 false 일 때 무엇을 바로 올리는가. "all" 은 판정대로 전부,
+        # "changes" 는 변경 요청(REQUEST_CHANGES)만 — 승인·코멘트는 초안으로 남긴다.
+        "autoPost": "all",
         "maxFindingsPerPR": 15,
         # blocking | suggestion | nit — 이 등급 이상만 게시
         "minSeverity": "nit",
@@ -270,3 +273,14 @@ def repo_entry(cfg, repo):
     if lp:
         entry["localPath"] = os.path.expanduser(lp)
     return entry
+
+
+def post_mode(cfg):
+    """게시 모드: "draft"(초안만) · "changes"(변경 요청만 바로 게시) · "auto"(전부 바로 게시).
+
+    dryRun 이 켜져 있으면 autoPost 가 무엇이든 초안만 남긴다 — 끄는 쪽이 늘 이긴다.
+    """
+    post = cfg.get("post") or {}
+    if post.get("dryRun", True):
+        return "draft"
+    return "changes" if post.get("autoPost") == "changes" else "auto"

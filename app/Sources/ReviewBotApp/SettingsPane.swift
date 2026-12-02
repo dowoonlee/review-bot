@@ -9,7 +9,6 @@ struct SettingsPaneView: View {
     @Environment(Prefs.self) private var prefs
     @State private var minutes: Int = 15
     @State private var cap: Int = 2
-    @State private var clearing = false
     @State private var dropTarget = false
     @State private var newRepo = ""
     @State private var newRepoPath = ""
@@ -120,17 +119,10 @@ struct SettingsPaneView: View {
 
     private var posting: some View {
         section("게시") {
-            Toggle(isOn: Binding(get: { store.autoPost },
-                                 set: { on in Task { await store.setAutoPost(on) } })) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(store.autoPost ? "자동 게시" : "검토 후 게시")
-                    Text(store.autoPost
-                         ? "리뷰가 끝나면 판정대로 바로 GitHub 에 올립니다"
-                         : "초안만 남깁니다 — 읽어 보고 직접 게시합니다")
-                        .f(.caption).foregroundStyle(.secondary)
-                }
+            VStack(alignment: .leading, spacing: 6) {
+                PostModePicker()
+                Text(store.postMode.detail).f(.caption).foregroundStyle(.secondary)
             }
-            .disabled(store.busy != nil)
 
             if let c = store.config {
                 row("게시할 최소 등급", c.minSeverity ?? "-")
@@ -340,27 +332,13 @@ struct SettingsPaneView: View {
 
     private var history: some View {
         section("이력") {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("기록 \(store.runs.count)건").f(.callout)
-                    Text("목록에서 PR 이나 기록을 오른쪽 클릭하면 하나씩도 지웁니다. 지워도 처리 지문은 남으므로 다시 리뷰하지 않습니다.")
-                        .f(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer()
-                Button("전체 비우기", role: .destructive) { clearing = true }
-                    .buttonStyle(.bordered)
-                    .disabled(store.busy != nil || store.runs.isEmpty)
-            }
+            Text("기록 \(store.runs.count)건").f(.callout)
+            Text("전체 비우기는 왼쪽 메뉴의 “이력 비우기”에 있습니다. 목록에서 PR 이나 기록을 오른쪽 클릭하면 하나씩도 지웁니다. 지워도 처리 지문은 남으므로 다시 리뷰하지 않습니다.")
+                .f(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             Text("틱마다 자동으로도 정리합니다 — claude 세션 3일, 초안 14일, 이력 2000줄, 로그 5MB, 처리 지문 90일이 지나면 지웁니다.")
                 .f(.caption).foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
-        }
-        .confirmationDialog("이력을 전부 지울까요?", isPresented: $clearing) {
-            Button("전체 삭제", role: .destructive) { Task { await store.forgetAll() } }
-            Button("취소", role: .cancel) {}
-        } message: {
-            Text("실행 기록 \(store.runs.count)건이 사라집니다. GitHub 에 올라간 리뷰와 처리 지문은 그대로라, 지웠다고 다시 리뷰하지는 않습니다.")
         }
     }
 

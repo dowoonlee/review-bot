@@ -568,7 +568,7 @@ struct DraftDetailView: View {
         }
         .defaultScrollAnchor(.top)
         .confirmationDialog(publishQuestion, isPresented: $confirming) {
-            Button(publishLabel, role: .destructive) { Task { await store.publish(draft) } }
+            Button(publishLabel, role: .destructive) { store.publish(draft) }
             Button("취소", role: .cancel) {}
         } message: {
             Text("\(publishConsequence)\n\n여기 보이는 그대로 \(draft.repo)#\(String(draft.number)) 에 올라갑니다. 리뷰를 다시 돌리지는 않습니다. 초안을 만든 뒤 새 커밋이 올라왔다면 게시가 실패하고, 다시 리뷰할지 묻습니다.")
@@ -576,10 +576,10 @@ struct DraftDetailView: View {
         // 게시가 새 커밋 때문에 실패했다 — 낡은 좌표로 올리지 않고 새 head 로 다시 리뷰할지 묻는다.
         .confirmationDialog("게시 실패 — 새 커밋이 올라왔습니다", isPresented: staleAsked) {
             Button("새 커밋으로 다시 리뷰") {
-                store.stalePublish = nil
+                store.stalePublishes.remove(publishKey)
                 Task { await store.review(draft.repo, draft.number) }
             }
-            Button("나중에", role: .cancel) { store.stalePublish = nil }
+            Button("나중에", role: .cancel) { store.stalePublishes.remove(publishKey) }
         } message: {
             Text("초안을 만든 뒤 \(draft.repo)#\(String(draft.number)) 에 새 커밋이 올라와 인라인 좌표가 어긋날 수 있어 게시하지 않았습니다.\n\n새 커밋 기준으로 다시 리뷰해 초안을 맞출까요? 게시 방식을 바꿔 두었다면 그 방식으로 방향을 정한 채 다시 리뷰합니다.")
         }
@@ -681,12 +681,23 @@ struct DraftDetailView: View {
         HStack {
             // 봇이 다른 PR 을 리뷰하는 중이어도 이 초안은 올릴 수 있다 — 게시는 이 PR
             // 만 잠근다. 같은 PR 을 리뷰 중일 때만 막는다.
+            // 다른 초안이 게시되는 중이어도 누를 수 있다 — 대기열에 들어가 차례로 나간다.
             Button { confirming = true } label: {
-                Label(publishLabel, systemImage: publishIcon)
+                switch store.publishSlot(draft.repo, draft.number) {
+                case .publishing: Label("게시 중…", systemImage: "arrow.up.circle")
+                case .waiting(let position): Label("게시 대기 \(position)번째", systemImage: "clock")
+                case nil: Label(publishLabel, systemImage: publishIcon)
+                }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(store.draftLocked(draft.repo, draft.number))
-            .help(reviewingThisPR ? "봇이 이 PR 을 리뷰하는 중입니다 — 끝나면 게시할 수 있습니다" : "")
+            .disabled(store.publishBlocked(draft.repo, draft.number))
+            .help(publishHelp)
+            if case .waiting = store.publishSlot(draft.repo, draft.number) {
+                Button { store.cancelPublish(draft.repo, draft.number) } label: {
+                    Label("대기 취소", systemImage: "xmark.circle")
+                }
+                .help("게시 대기열에서 뺍니다. 초안은 그대로 남습니다.")
+            }
 
             Button {
                 if let url = URL(string: "https://github.com/\(draft.repo)/pull/\(draft.number)") {
@@ -729,11 +740,21 @@ struct DraftDetailView: View {
 
     private var staleAsked: Binding<Bool> {
         Binding(
-            get: { store.stalePublish?.repo == draft.repo && store.stalePublish?.number == draft.number },
-            set: { if !$0, store.stalePublish?.repo == draft.repo, store.stalePublish?.number == draft.number {
-                store.stalePublish = nil
-            } })
+            get: { store.stalePublishes.contains(publishKey) },
+            set: { if !$0 { store.stalePublishes.remove(publishKey) } })
     }
+
+    private var publishHelp: String {
+        switch store.publishSlot(draft.repo, draft.number) {
+        case .publishing: return "GitHub 에 올리는 중입니다"
+        case .waiting: return "앞선 게시가 끝나면 이어서 올립니다"
+        case nil:
+            if reviewingThisPR { return "봇이 이 PR 을 리뷰하는 중입니다 — 끝나면 게시할 수 있습니다" }
+            return store.busy != nil ? "다른 작업이 끝나면 이어서 올립니다 — 지금 눌러 두면 게시 대기열에 들어갑니다" : ""
+        }
+    }
+
+    private var publishKey: String { PublishQueue.key(draft.repo, draft.number) }
 
     private var reviewingThisPR: Bool {
         store.health == .running && store.current?.repo == draft.repo && store.current?.number == draft.number

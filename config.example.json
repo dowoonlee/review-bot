@@ -61,6 +61,7 @@
   },
   "post": {
     "dryRun": true,
+    "autoPost": "all",
     "maxFindingsPerPR": 15,
     "minSeverity": "nit",
     "autonomous": true,
