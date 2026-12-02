@@ -351,8 +351,8 @@ def _summary_body(payload, inline, demoted, verdict=None, note=None):
         if len(flaky) > 10:
             parts.append("- 그 외 %d건" % (len(flaky) - 10))
 
-    if payload.get("summary"):
-        parts += ["", "### 리뷰어 요약", "", payload["summary"]]
+    # 리뷰어 요약(서브에이전트의 작업 일지)은 게시하지 않는다 — PR 작성자가 읽을 내용이 아니고
+    # batch 마다 붙어 본문을 수만 자로 불렸다. runs.jsonl 과 초안 파일에는 그대로 남는다.
 
     rest = [f for f in demoted if f not in must]
     if rest:
@@ -382,11 +382,21 @@ def _summary_body(payload, inline, demoted, verdict=None, note=None):
             if counts:
                 label += " · " + ", ".join("%s %d" % item for item in sorted(counts.items()))
             source = "CI 대체" if test.get('source') == 'ci' else "로컬"
-            parts.append("- %s %s: **%s** (`%s`)" % (source, test["name"], label, test["command"]))
-            if test.get('scopeReason'):
-                parts.append("  - 검증 범위 근거: " + test['scopeReason'])
-            if test.get('requiredCases'):
-                parts.append("  - 필수 케이스: " + ", ".join("`%s`" % case for case in test['requiredCases']))
+            parts.append("- %s %s: **%s**" % (source, test["name"], label))
+            # 실행 명령·범위 근거·필수 케이스 전체 목록은 싣지 않는다 (한 줄이 11만 자가 된 적이 있다).
+            # 필수 케이스는 개수와, 통과하지 못한 것만 보인다.
+            required = test.get('requiredCases') or []
+            if required:
+                status = {case.get('id'): case.get('status') for case in test.get('cases') or []}
+                bad = [case for case in required if status.get(case) != 'passed']
+                if status and not bad:
+                    parts.append("  - 필수 케이스 %d건 모두 통과" % len(required))
+                elif status:
+                    parts.append("  - 필수 케이스 %d건 중 통과하지 못함: %s%s" % (
+                        len(required), ", ".join("`%s` (%s)" % (c, status.get(c) or "결과 없음") for c in bad[:10]),
+                        " 외 %d건" % (len(bad) - 10) if len(bad) > 10 else ""))
+                else:
+                    parts.append("  - 필수 케이스 %d건 (케이스별 결과 없음)" % len(required))
         baseline = evidence.get("baseline") or {}
         if baseline.get("status") == "complete":
             parts.append("- 기준선: base `%s` 에서 실패한 명령 %d개를 같은 절차로 재실행했습니다."
@@ -397,10 +407,13 @@ def _summary_body(payload, inline, demoted, verdict=None, note=None):
             if check["kind"] == "visual":
                 continue
             covering = [t for t in evidence.get("tests") or [] if check["kind"] in (t.get("covers") or [])]
+            if covering and all(t.get("status") == "passed" for t in covering):
+                continue        # 위 테스트 줄이 이미 통과를 말한다
             state = ", ".join("%s **%s**" % (t.get("name"), t.get("status")) for t in covering) or "**검증 항목 없음**"
             parts.append("- 변경 유형별 필수 검증 `%s` (%s): %s" % (check["kind"], ", ".join(check["paths"]), state))
         visual = evidence.get("visual") or {}
-        parts.append("- 화면 검증: %s — %s" % (visual.get("status", "미실행/해당 없음"), visual.get("summary", "")))
+        if visual.get("status"):
+            parts.append("- 화면 검증: %s%s" % (visual["status"], " — " + visual["summary"] if visual.get("summary") else ""))
         for follow in evidence.get("followUps") or []:
             if follow.get("kind") == "junit-report":
                 parts.append("- 후속 검증: base 에서도 실패한 필수 명령(%s)에 케이스별 보고서를 붙여 다시 실행했습니다 — %s" % (
@@ -414,14 +427,19 @@ def _summary_body(payload, inline, demoted, verdict=None, note=None):
     ci = payload.get("ci_evidence") or {}
     if ci:
         parts.append("- CI: %s (head `%s`)" % (ci.get("state"), ci.get("sha")))
+        # 통과·건너뜀은 싣지 않는다 — 꺼 둔 게이트가 매번 SKIPPED 로 줄을 채웠다.
         for check in ci.get("checks") or []:
+            if (check.get("conclusion") or "").upper() in ("SUCCESS", "SKIPPED", "NEUTRAL"):
+                continue
             parts.append("  - %s: %s %s" % (check["name"], check.get("conclusion") or check.get("status"), check.get("url") or ""))
     coverage = payload.get("coverage") or {}
-    if coverage:
-        parts.append("- 변경 파일 %d개 · %d묶음 · 묶음 검토 완료 %d/%d · 통합 검토 완료 %d/%d" % (
+    # 묶음 진행 수치는 다 끝나지 않았을 때만 싣는다 — 다 끝났으면 작성자에게 정보가 없다.
+    if coverage and (coverage.get("completed") != coverage.get("planned")
+                     or coverage.get("integrationCompleted") != coverage.get("integrationPlanned")):
+        parts.append("- 검토가 일부만 끝났습니다: 변경 파일 %d개 · %d묶음 · 묶음 검토 완료 %d/%d · 통합 검토 완료 %d/%d" % (
             coverage["files"], coverage["batches"], coverage["completed"], coverage["planned"],
             coverage["integrationCompleted"], coverage["integrationPlanned"]))
-        parts.append("- 위 수치는 실행 완료 범위입니다. 실제 추적한 코드와 미확인 사항은 리뷰어 요약을 참고하세요.")
+    if coverage:
         for missing in coverage.get("unavailable") or []:
             parts.append("- 확인하지 못한 diff: `%s` — %s" % (missing["path"], missing["reason"]))
     for task, replacement in (payload.get('coverageExceptions') or {}).items():
@@ -1137,6 +1155,9 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                 fp.write("---\n\n### 판정이 버린 지적 %d건\n" % len(dropped))
                 for f in dropped:
                     fp.write("- [%s] %s\n" % (f["severity"], f["title"]))
+            if payload.get("summary"):
+                # 게시 본문에는 없다 — 초안을 읽는 사람만 본다.
+                fp.write("---\n\n### 리뷰어 요약 (게시하지 않음)\n\n%s\n\n" % payload["summary"])
             if filtered:
                 fp.write("---\n\n### 등급 문턱(%s) 아래라 싣지 않은 지적 %d건\n"
                          % (pcfg.get("minSeverity"), len(filtered)))

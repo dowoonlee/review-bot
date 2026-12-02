@@ -444,6 +444,49 @@ class TestEvidenceTests(unittest.TestCase):
         self.assertTrue(runtime.approval_block(result))
 
 
+class SummaryBodyNoiseTests(unittest.TestCase):
+    """게시 본문은 작성자가 읽을 것만 — 봇의 작업 일지와 통과한 것의 목록은 싣지 않는다."""
+
+    def body(self, payload):
+        return runpy.run_path(str(BOT))['_summary_body'](payload, [], [], {'event': 'APPROVE'})
+
+    def test_passing_evidence_stays_short(self):
+        ids = ['t::case_%d' % i for i in range(500)]
+        test = {'name': 'unit', 'command': 'uv run pytest --junitxml=/work/x.xml', 'status': 'passed',
+                'scopeReason': 'why this scope', 'requiredCases': ids, 'covers': ['migration-roundtrip'],
+                'cases': [{'id': i, 'status': 'passed'} for i in ids]}
+        evidence = dict(GOOD, tests=[test], requiredChecks=[{'kind': 'migration-roundtrip', 'paths': ['m.py']}])
+        text = self.body({'runtime': evidence, 'summary': '**batch-001-code-reviewer** — RepoMind 는 호출하지 않았다',
+                          'ci_evidence': {'state': 'success', 'sha': 'head', 'checks': [
+                              {'name': 'gate', 'conclusion': 'SKIPPED', 'url': 'u1'},
+                              {'name': 'graph', 'conclusion': 'SUCCESS', 'url': 'u2'}]},
+                          'coverage': {'files': 3, 'batches': 1, 'completed': 3, 'planned': 3,
+                                       'integrationCompleted': 0, 'integrationPlanned': 0}})
+        self.assertIn('필수 케이스 500건 모두 통과', text)
+        for noise in ('t::case_1', '--junitxml', 'why this scope', '리뷰어 요약', 'RepoMind', 'SKIPPED',
+                      'graph', '화면 검증', '묶음 검토', '위 수치는', 'migration-roundtrip'):
+            self.assertNotIn(noise, text)
+        self.assertLess(len(text), 600)
+
+    def test_problems_are_still_named(self):
+        test = {'name': 'unit', 'command': 'pytest', 'status': 'failed', 'requiredCases': ['t::ok', 't::bad', 't::gone'],
+                'cases': [{'id': 't::ok', 'status': 'passed'}, {'id': 't::bad', 'status': 'failed'}]}
+        evidence = dict(GOOD, tests=[test], requiredChecks=[{'kind': 'migration-roundtrip', 'paths': ['m.py']}],
+                        visual={'status': 'failed', 'summary': '버튼이 안 보임'})
+        text = self.body({'runtime': evidence,
+                          'ci_evidence': {'state': 'failure', 'sha': 'head', 'checks': [
+                              {'name': 'lint', 'conclusion': 'FAILURE', 'url': 'u'}]},
+                          'coverage': {'files': 3, 'batches': 2, 'completed': 1, 'planned': 2,
+                                       'integrationCompleted': 0, 'integrationPlanned': 1}})
+        self.assertIn('`t::bad` (failed)', text)
+        self.assertIn('`t::gone` (결과 없음)', text)
+        self.assertNotIn('t::ok', text)
+        self.assertIn('migration-roundtrip', text)
+        self.assertIn('화면 검증: failed — 버튼이 안 보임', text)
+        self.assertIn('lint: FAILURE', text)
+        self.assertIn('묶음 검토 완료 1/2', text)
+
+
 class RejudgeTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
