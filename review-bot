@@ -51,6 +51,7 @@ from lib import outcomes as outcomes_mod
 from lib import queue as queue_mod
 from lib import repomind as repomind_mod
 from lib import secrets
+from lib import usage
 from lib import reviewer
 from lib import runtime
 from lib import policy
@@ -668,10 +669,15 @@ def _cleanup_worktree(base, path, ref, result):
 
 
 def process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge=False):
+    usage.begin(pr["repo"], pr["number"])
     try:
         return _process_pr(pr, cfg, state, force, mcp, force_size, rejudge)
     finally:
         store.clear_current()
+        try:
+            usage.finish()
+        except OSError as e:
+            _log("  사용량 기록 실패: %s" % e)
         # 리뷰가 끝나면 바로, 체크포인트가 더는 가리키지 않는 이 PR 의 이전 실행을 지운다.
         try:
             janitor.prune_superseded(checkpoints.load(pr["repo"], pr["number"]))
@@ -724,6 +730,10 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
         _log("  리뷰 요청 이력을 읽지 못했습니다 — 재요청은 다음 틱에서 봅니다: %s"
              % str(e)[:80])
     result["requestedAt"] = (requested or {}).get("at")
+    try:
+        usage.note_request(repo, number, requested, (meta.get("author") or {}).get("login") or "")
+    except OSError as e:
+        _log("  리뷰 요청 기록 실패: %s" % e)
     identity = checkpoints.identity(meta, cfg, me)
     cached = checkpoints.load(repo, number, identity) if (rejudge or pr.get('_rejudge')) else None
     if pr.get('_rejudge') and not cached:
@@ -1378,6 +1388,7 @@ def _publish(repo, number, cfg, preview=False):
                    event=result.get("event"), decision=result.get("decision"))
     store.commit(None, record)
     store.log_run(result)
+    _note_verdict(result)
     try:
         os.remove(path)                 # 게시했으니 대기 목록에서 뺀다 (.md 는 남는다)
     except OSError:
@@ -1722,6 +1733,9 @@ def _gc(cfg, verbose=False):
     nt = janitor.trim_runs(store.LOG, g.get("runsMaxLines", 2000))
     if nt:
         out.append("이력 %d줄" % nt)
+    nu = usage.prune(g.get("usageDays", 100))
+    if nu:
+        out.append("사용량 기록 %d줄" % nu)
     nv = janitor.trim_runs(store.VERIFY_LOG, g.get("verifyMaxLines", 20000))
     if nv:
         out.append("반증 기록 %d줄" % nv)
@@ -1743,6 +1757,41 @@ def _gc(cfg, verbose=False):
     if errors:
         _log('정리 미완료 %d건 — 다음 실행에서 다시 회수합니다.' % len(errors))
     return {'cleaned': out, 'errors': errors}
+
+
+def _note_verdict(result):
+    try:
+        usage.note_verdict(result)
+    except OSError as e:
+        _log("  판정 기록 실패: %s" % e)
+
+
+def cmd_stats(args, cfg):
+    """통계 장부의 지난 기간을 GitHub 이력으로 채운다. 읽기만 하고, 두 번 돌려도 늘지 않는다."""
+    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - args.days * 86400))
+    requests = verdicts = failed = 0
+    for acct, repos in _accounts(cfg).items():
+        try:
+            me = gh.whoami(acct)
+            prs = [p for p in gh.recently_involved(since[:10], account=acct) if p["repo"] in repos]
+        except gh.GhError as e:
+            _log("계정 조회 실패 (%s): %s" % (acct or "전역 gh", e))
+            failed += 1
+            continue
+        _log("%s — PR %d건 확인" % (me, len(prs)))
+        for pr in prs:
+            try:
+                history = gh.review_history(pr["repo"], pr["number"], me, account=acct)
+            except gh.GhError as e:
+                _log("  실패 %s#%s — %s" % (pr["repo"], pr["number"], str(e)[:120]))
+                failed += 1
+                continue
+            added = usage.backfill(pr["repo"], pr["number"], history, since)
+            requests += added[0]
+            verdicts += added[1]
+    print("최근 %d일 — 리뷰 요청 %d건 · 판정 %d건 추가%s"
+          % (args.days, requests, verdicts, " · 조회 실패 %d건" % failed if failed else ""))
+    return 1 if failed else 0
 
 
 def cmd_gc(args, cfg):
@@ -1894,6 +1943,7 @@ def _tick(cfg):
                 requestedAt=r.get("requestedAt"), event=r.get("event"),
                 pending=r.get("pending", False), decision=r.get("decision")))
             store.log_run(r)
+            _note_verdict(r)
         where = "검증 대기" if r.get("pending") else "초안" if r.get("draft") else ("게시" if r.get("posted") else "-")
         _log("  %s — %s · inline %d · 요약 %d"
              % (where, EVENT_LABEL.get(r.get("event"), r.get("event") or "-"),
@@ -2013,6 +2063,7 @@ def _review_requested(cfg, repo, number, options, state, shared):
             requestedAt=r.get("requestedAt"), event=r.get("event"),
             pending=r.get("pending", False), decision=r.get("decision")))
         store.log_run(r)
+        _note_verdict(r)
         return "done", r
 
 
@@ -3304,6 +3355,11 @@ def main():
                     help="틱 한 번에 리뷰할 PR 최대 건수. 생략하면 조회")
     cp.set_defaults(fn=cmd_cap)
     sub.add_parser("gc").set_defaults(fn=cmd_gc)
+    sa = sub.add_parser("stats", help="통계 장부 관리")
+    sb = sa.add_subparsers(dest="action", required=True)
+    bf = sb.add_parser("backfill", help="지난 리뷰 요청·판정을 GitHub 이력에서 채운다")
+    bf.add_argument("--days", type=int, default=30)
+    bf.set_defaults(fn=cmd_stats)
     sub.add_parser("doctor").set_defaults(fn=cmd_doctor)
     args = ap.parse_args(_positional_targets(sys.argv[1:]))
     if not getattr(args, "fn", None):

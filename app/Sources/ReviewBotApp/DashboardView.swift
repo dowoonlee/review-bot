@@ -5,6 +5,7 @@ enum Selection: Hashable {
     case settings
     case requests(Bool)
     case issues
+    case stats
     case sent(String)
     case draft(String)
     case run(String)
@@ -20,6 +21,7 @@ enum Selection: Hashable {
         case .settings: "settings"
         case .requests(let sent): sent ? "sentRequests" : "receivedRequests"
         case .issues: "issues"
+        case .stats: "stats"
         case .sent(let id): "sent:\(id)"
         case .log: "log"
         case .draft(let id): "draft:\(id)"
@@ -36,6 +38,7 @@ enum Selection: Hashable {
         case "sentRequests": .requests(true)
         case "receivedRequests": .requests(false)
         case "issues": .issues
+        case "stats": .stats
         case "log": .log
         default: nil
         }
@@ -206,6 +209,7 @@ struct DashboardView: View {
                         }
                     }
                 }
+                navigationRow(.stats) { Label("통계", systemImage: "chart.bar") }
             }
             .padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 12)
             Divider().padding(.horizontal, 14)
@@ -458,6 +462,8 @@ struct DashboardView: View {
                 .id(sent)
         case .issues:
             IssuesPaneView()
+        case .stats:
+            StatsPaneView()
         case .sent(let id):
             if let pr = store.sentPRs.first(where: { $0.id == id }) {
                 SentPRDetailView(pr: pr) { selection = .requests(true) }

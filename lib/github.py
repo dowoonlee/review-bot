@@ -551,6 +551,81 @@ def review_requester(repo, number, login, account=None):
     return (last or {}).get("by") or None
 
 
+_HISTORY_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      author { login }
+      timelineItems(last: 100, itemTypes: [REVIEW_REQUESTED_EVENT]) {
+        nodes { ... on ReviewRequestedEvent {
+          createdAt
+          actor { login }
+          requestedReviewer {
+            ... on User { login }
+            ... on Team { slug }
+            ... on Mannequin { login }
+          }
+        } }
+      }
+      reviews(last: 100) { nodes { state submittedAt body author { login } } }
+    }
+  }
+}
+"""
+
+_REVIEW_EVENTS = {"APPROVED": "APPROVE", "CHANGES_REQUESTED": "REQUEST_CHANGES",
+                  "COMMENTED": "COMMENT"}
+
+
+def recently_involved(since, account=None, limit=300):
+    """`since`(YYYY-MM-DD) 뒤로 움직인 PR 중 내가 리뷰했거나 리뷰 요청을 받고 있는 것.
+
+    요청은 답하고 나면 검색의 `review-requested` 에서 빠지고 `reviewed-by` 로 옮겨
+    가므로 둘을 합쳐야 지난 요청이 잡힌다. 답하지 않은 채 요청이 취소된 PR 은 어느
+    쪽에도 없어 빠진다.
+    """
+    seen = {}
+    for flag in ("--reviewed-by=@me", "--review-requested=@me"):
+        rows = _gh_json(["search", "prs", flag, "--updated", ">=" + since,
+                         "--limit", str(limit), "--json", "repository,number"],
+                        timeout=60, account=account)
+        for r in rows or []:
+            repo = (r.get("repository") or {}).get("nameWithOwner")
+            if repo and r.get("number"):
+                seen[(repo, r["number"])] = {"repo": repo, "number": r["number"]}
+    return list(seen.values())
+
+
+def review_history(repo, number, login, account=None):
+    """이 PR 에서 나에게 온 리뷰 요청 전부와 내가 낸 리뷰 판정 전부.
+
+    스레드에 답글을 달아도 GitHub 은 본문 없는 COMMENTED 리뷰를 하나 만든다. 그것은
+    판정이 아니라서, 코멘트는 본문이 있는 것만 센다.
+    """
+    owner, _, name = (repo or "").partition("/")
+    payload = _gh_json(["api", "graphql", "-f", "query=" + _HISTORY_QUERY,
+                        "-f", "owner=" + owner, "-f", "name=" + name,
+                        "-F", "number=%d" % int(number)], timeout=60, account=account)
+    if payload.get("errors"):
+        raise GhError("리뷰 이력 GraphQL 조회 실패 (%s#%s)" % (repo, number))
+    pr = (((payload.get("data") or {}).get("repository") or {}).get("pullRequest") or {})
+    mine = (login or "").lower()
+    requests, reviews = [], []
+    for e in (pr.get("timelineItems") or {}).get("nodes") or []:
+        target = e.get("requestedReviewer") or {}
+        if (target.get("login") or target.get("slug") or "").lower() == mine and e.get("createdAt"):
+            requests.append({"at": e["createdAt"], "by": (e.get("actor") or {}).get("login") or ""})
+    for r in (pr.get("reviews") or {}).get("nodes") or []:
+        event = _REVIEW_EVENTS.get(r.get("state"))
+        if ((r.get("author") or {}).get("login") or "").lower() != mine or not event or not r.get("submittedAt"):
+            continue
+        if event == "COMMENT" and not (r.get("body") or "").strip():
+            continue
+        reviews.append({"at": r["submittedAt"], "event": event})
+    return {"author": (pr.get("author") or {}).get("login") or "",
+            "requests": requests, "reviews": reviews}
+
+
 ISSUE_REF_RE = re.compile(r"#(\d+)")
 
 

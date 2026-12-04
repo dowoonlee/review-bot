@@ -185,6 +185,8 @@ DEFAULTS = {
         "draftDays": 14,
         "evidenceDays": 14,
         "runsMaxLines": 2000,
+        # 사용량 화면의 가장 긴 창이 한 달이라 그보다 넉넉히 남긴다.
+        "usageDays": 100,
         # 반증 기록은 지적 단위라 더 빨리 쌓이지만, 임계값을 정할 때 분포를
         # 봐야 하는 자료라 넉넉히 남긴다.
         "verifyMaxLines": 20000,

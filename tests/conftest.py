@@ -6,7 +6,7 @@ the app lost track of what the bot was looking at.
 """
 import pytest
 
-from lib import outcomes, store
+from lib import outcomes, store, usage
 
 
 @pytest.fixture(autouse=True)
@@ -17,3 +17,5 @@ def _isolated_state(tmp_path, monkeypatch):
         monkeypatch.setattr(store, name, str(tmp_path / file))
     # A tick driven by a test would otherwise collect outcomes into the live state.
     monkeypatch.setattr(outcomes, 'path', lambda: str(tmp_path / 'outcomes.json'))
+    # The usage ledger is written on every driven review, so it is redirected the same way.
+    monkeypatch.setattr(usage, 'path', lambda: str(tmp_path / 'usage.jsonl'))

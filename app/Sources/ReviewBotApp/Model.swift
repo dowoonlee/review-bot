@@ -22,6 +22,7 @@ enum BotPaths {
     static var schedule: URL { state.appending(path: "schedule.json") }
     static var queue: URL { state.appending(path: "queue.json") }
     static var runsLog: URL { state.appending(path: "runs.jsonl") }
+    static var usageLog: URL { state.appending(path: "usage.jsonl") }
     static var botLog: URL { state.appending(path: "bot.log") }
     /// 날짜별 틱 로그가 사는 곳. 사람이 읽는 것은 이쪽이다.
     static var logsDir: URL { state.appending(path: "logs") }

@@ -21,6 +21,7 @@ from lib import batches as batch_mod
 from lib import agents as agents_mod
 from lib import config as cfg_mod
 from lib import policy
+from lib import usage
 
 from lib.paths import HOME
 
@@ -593,6 +594,7 @@ def _run_model(prompt, cwd, model, max_turns, timeout, tag, tools, key, mcp):
         cmd += ["--allowedTools", ",".join(allow)]
     out, err, rc = _invoke(cmd, prompt, cwd, timeout, env_extra)
     envelope = _envelope(out)
+    usage.add(envelope)
     spent = float((envelope or {}).get("total_cost_usd") or 0.0)
     if (envelope or {}).get("stop_reason") == "refusal":
         raise ReviewError("안전 분류기가 요청을 막음 (%s): %s"
@@ -614,6 +616,7 @@ def _run_model(prompt, cwd, model, max_turns, timeout, tag, tools, key, mcp):
         except ReviewError as e:
             raise ReviewError("턴 예산 소진 뒤 마무리 실패: %s" % e, cost=spent)
         env2 = _envelope(out2)
+        usage.add(env2, resumed_from=envelope)
         if rc2 == 0 and env2:
             payload = _finish(env2, tag, key)
             c2 = float(env2.get("total_cost_usd") or 0.0)

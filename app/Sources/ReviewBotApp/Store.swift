@@ -15,6 +15,8 @@ final class BotStore {
     var lastUpdateCheckAttempt: Date?
     private var updateCheckTask: Task<Void, Never>?
     var runs: [RunRecord] = []
+    /// 리뷰 요청과 토큰 사용 장부. 이력을 비워도 남는다.
+    var usage: [UsageEntry] = []
     var logLines: [LogLine] = []
     /// 지금 보고 있는 날짜. 기본은 오늘 — 지난 로그는 사용자가 고를 때만 읽는다.
     var logDay: String = BotPaths.today
@@ -78,6 +80,7 @@ final class BotStore {
     }
 
     private var runsOffset: UInt64 = 0
+    private var usageOffset: UInt64 = 0
     private var logOffset: UInt64 = 0
     private var sessionOffsets: [String: UInt64] = [:]
     private var sessionCache: [String: LiveSession] = [:]
@@ -222,6 +225,7 @@ final class BotStore {
         readUpdates()
         readHomeTasks()
         readRuns()
+        readUsage()
         readLog()
         readReviewed()
         readFlags()
@@ -340,6 +344,15 @@ final class BotStore {
             if let r = try? dec.decode(RunRecord.self, from: Data(line)) { runs.append(r) }
         }
         runs.sort { ($0.at ?? "") > ($1.at ?? "") }
+    }
+
+    private func readUsage() {
+        guard let tail = newBytes(BotPaths.usageLog, offset: &usageOffset) else { return }
+        if tail.restarted { usage.removeAll() }
+        let dec = JSONDecoder()
+        for line in tail.data.split(separator: UInt8(ascii: "\n")) where !line.isEmpty {
+            if let entry = try? dec.decode(UsageEntry.self, from: Data(line)) { usage.append(entry) }
+        }
     }
 
     /// 보고 있는 날짜를 바꾼다. 파일이 다르므로 처음부터 다시 읽는다.

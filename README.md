@@ -860,6 +860,7 @@ review-bot forget --all                              # 전부
 | 에이전트 인계 셸 | 앱이 iTerm 탭에 띄운 `zsh -lic …_review_bot_prompt…` | 탭이 닫혀 터미널·부모를 잃고 아무것도 실행하지 않은 채 10분 넘게 남은 것을 틱마다 종료합니다. 터미널이 붙어 있거나 에이전트가 돌고 있으면 건드리지 않습니다. |
 | 리뷰 초안 | `state/drafts/` | `gc.draftDays` (기본 14일) |
 | 실행 이력 | `state/runs.jsonl` | `gc.runsMaxLines`(기본 2000줄)를 넘으면 오래된 것부터 |
+| 사용량 장부 | `state/usage.jsonl` | `gc.usageDays`(기본 100일)보다 오래된 줄. 이력을 비워도 남는다 |
 | launchd 로그 | `state/bot.log`, `bot.err` | `gc.logMaxBytes`(기본 5MB)를 넘으면 `.1` 로 한 세대만 |
 | 처리 기록 | `state/reviewed.json` | `gc.reviewedDays` (기본 90일) |
 | 캐시 클론 | `state/repos/<repo>` | 화이트리스트에서 빠지면 |
