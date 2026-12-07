@@ -225,6 +225,10 @@ def repeated_plan_failures(plan, previous=None):
             test.get('report') == failed[test['id']].get('report')]
 
 
+_PLAN_FIELDS = ('name', 'command', 'report', 'required', 'requiredCases', 'scopeReason', 'requires',
+                'covers', 'scopeChecks', 'artifactPaths', 'nativeArtifact', 'ciChecks', 'ciReason')
+
+
 def preserve(plan, previous=None):
     plan = copy.deepcopy(plan)
     old = {check_id(t): t for t in obligations(previous)}
@@ -243,9 +247,13 @@ def preserve(plan, previous=None):
         if original:
             outcome = results.get(identity) or {}
             changed = any(test.get(k) != original.get(k) for k in ('command', 'report'))
+            if (changed and outcome.get('status') == 'baseline' and test.get('scopeChecks')
+                    and test['command'] != original['command']):
+                raise ContractError('scopeChecks는 원래 명령을 유지하고 변경 범위를 검사할 별도 항목에 연결하세요: '
+                                    + original['name'])
             if changed and (satisfied(outcome) or
                             (outcome.get('status') == 'failed' and failure_kind(outcome) == 'test')):
-                test = {k: original[k] for k in ('id', 'name', 'command', 'report', 'required', 'requiredCases', 'scopeReason', 'requires', 'covers') if k in original}
+                test = {k: original[k] for k in _PLAN_FIELDS if k in original}
                 test['id'] = identity
             elif changed and not test.get('repairReason'):
                 # An unexplained rewrite neither replaces the obligation nor discards the
@@ -254,9 +262,14 @@ def preserve(plan, previous=None):
                 if (command_core(test.get('command', '')) != command_core(original.get('command', '')) or
                         test.get('report') != original.get('report')):
                     extra.append({k: v for k, v in test.items() if k != 'id'})
-                test = {k: original[k] for k in ('name', 'command', 'report', 'required', 'requiredCases', 'scopeReason', 'requires', 'covers') if k in original}
+                test = {k: original[k] for k in _PLAN_FIELDS if k in original}
                 test['id'] = identity
             test['required'] = original.get('required', True)
+            if original.get('nativeArtifact'):
+                for key in ('nativeArtifact', 'ciChecks', 'ciReason'):
+                    test[key] = original[key]
+            if original.get('scopeChecks'):
+                test['scopeChecks'] = list(dict.fromkeys(original['scopeChecks'] + test.get('scopeChecks', [])))
             if original.get('requires'):
                 test['requires'] = list(dict.fromkeys(original['requires'] + test.get('requires', [])))
             if original.get('scopeReason'):
@@ -274,7 +287,7 @@ def preserve(plan, previous=None):
         checks.append(dict(test, id=identity))
     for identity, original in old.items():
         if identity not in used:
-            checks.append({**{k: original[k] for k in ('name', 'command', 'report', 'required', 'requiredCases', 'scopeReason', 'requires', 'covers') if k in original},
+            checks.append({**{k: original[k] for k in _PLAN_FIELDS if k in original},
                            'id': identity})
     plan['tests'] = checks
     if any(t.get('required', True) for t in checks):

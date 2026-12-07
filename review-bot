@@ -370,6 +370,7 @@ def _summary_body(payload, inline, demoted, verdict=None, note=None):
     if payload.get("runtime", {}).get("status") not in (None, "disabled"):
         evidence = payload["runtime"]
         parts.append("head `%s`의 워크트리 코드와 격리 실행 결과를 확인했습니다." % evidence.get("sha", "?"))
+        scoped = runtime.scoped_baselines(evidence.get("tests") or [])
         for test in evidence.get("tests") or []:
             label = test["status"]
             base = test.get("baseline") or {}
@@ -384,6 +385,8 @@ def _summary_body(payload, inline, demoted, verdict=None, note=None):
                 label += " · " + ", ".join("%s %d" % item for item in sorted(counts.items()))
             source = "CI 대체" if test.get('source') == 'ci' else "로컬"
             parts.append("- %s %s: **%s**" % (source, test["name"], label))
+            if test.get('id') in scoped:
+                parts.append("  - 변경 동작을 직접 확인한 검사: " + ", ".join(scoped[test['id']]))
             # 실행 명령·범위 근거·필수 케이스 전체 목록은 싣지 않는다 (한 줄이 11만 자가 된 적이 있다).
             # 필수 케이스는 개수와, 통과하지 못한 것만 보인다.
             required = test.get('requiredCases') or []
@@ -441,7 +444,11 @@ def _summary_body(payload, inline, demoted, verdict=None, note=None):
             coverage["files"], coverage["batches"], coverage["completed"], coverage["planned"],
             coverage["integrationCompleted"], coverage["integrationPlanned"]))
     if coverage:
+        verified = policy.artifact_checks(payload)
         for missing in coverage.get("unavailable") or []:
+            if missing.get("reason") == "바이너리 diff" and missing["path"] in verified:
+                parts.append("- 배포 파일 내용 대조: `%s` — %s" % (missing["path"], verified[missing["path"]]))
+                continue
             parts.append("- 확인하지 못한 diff: `%s` — %s" % (missing["path"], missing["reason"]))
     for task, replacement in (payload.get('coverageExceptions') or {}).items():
         if isinstance(replacement, dict):
@@ -531,6 +538,9 @@ def _guard_event(event, findings, payload, pcfg, ci=None):
     blocked = policy.finding_block(event, findings)
     if blocked:
         return "COMMENT", blocked
+    if (event in ("COMMENT", "APPROVE") and not any(policy.disposition(f) != 'optional' for f in findings)
+            and (payload.get("runtime") or {}).get("limitations")):
+        return "COMMENT", runtime.approval_block(payload["runtime"])
     if event == "APPROVE":
         blocked = policy.coverage_block(payload)
         if blocked:
@@ -1069,6 +1079,7 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
         _log("  선택 지적으로 되살림 (판정이 사유 없이 버린 반증 통과 P3·설계 대안): %s"
              % (candidates[index].get("title") or "")[:60])
     verdict["placements"] = placements
+    payload["artifactEvidence"] = verdict.get("artifactEvidence") or {}
     payload["coverageExceptions"] = verdict.get("coverageExceptions") or {}
     inline, demoted, dropped = _apply_placements(candidates, inline,
                                                  verdict.get("placements") or {})

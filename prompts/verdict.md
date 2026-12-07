@@ -102,6 +102,12 @@ false 인 항목은 inline 으로 지정해도 본문으로 갑니다.
   coverageExceptions에 실패 task명을 키로, coveredBy에 성공 task명 배열과 reason에 구체적인
   대체 검토 근거를 적을 수 있습니다. "다른 두 명은 성공"은 근거가 아닙니다.
   읽지 못한 diff나 핵심 보안 관점을 확인했다고 추정하지 마세요.
+- 텍스트 diff가 없는 배포 파일은 runtime.tests의 artifactPaths와 명령·결과를 읽으세요. 정확히 그 파일을
+  검토한 head 소스에서 독립 재생성해 전체 내용이 일치한 경우에만 artifactEvidence에 경로와 검사 id를 적으세요.
+  ZIP 대조와 대상 OS에서 배포 실행 파일이 보인 동작은 별개입니다. 원본 바이너리를 단순 복사하여 다시 묶었다면
+  ZIP 내용 대조에만 해당합니다. 실행 근거가 없으면 COMMENT 첫 문장에 대상 OS와 미확인 동작을 적으세요.
+- scopeChecks로 이어진 검사가 원래 필수 동작을 직접 검증했는지 명령·결과를 확인하세요. 기존 실패와 무관한
+  검사가 통과했거나 필요한 파일·동작이 범위에 들지 않았으면 COMMENT로 남기세요.
 - CI 진행 중은 봇이 검증 대기로 관리합니다. CI 실패를 성공으로 간주하지 마세요.
 
 ## placement (지적마다)
@@ -125,6 +131,7 @@ false 인 항목은 inline 으로 지정해도 본문으로 갑니다.
 {{
   "event": "APPROVE|REQUEST_CHANGES|COMMENT",
   "reason": "왜 이 판정인지",
+  "artifactEvidence": {{}},
   "coverageExceptions": {{}},
   "findings": [
     {{"id": 0, "placement": "inline|body|drop", "disposition": "required|optional|uncertain", "why": "재현 조건·영향 또는 선택적 개선인 이유", "dropReason": "drop 일 때만: duplicate|out-of-scope|speculation"}}

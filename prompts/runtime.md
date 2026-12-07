@@ -33,6 +33,18 @@ JUnit 보고서가 없는 명령은 케이스가 아니라 명령 전체의 출�
 base 와 같으면 명령 전체가 baseline 이 되고, 새 오류 줄이 있거나 비교할 오류 줄이 없으면
 실패로 남습니다. 이때는 같은 명령에서 통과한 케이스가 근거로 잡히지 않으므로, 필수 명령이
 baseline 이 되면 통과 근거가 없어 승인이 막힙니다. JUnit 을 지원하는 도구에는 report 를 붙이세요.
+계획할 때 먼저 승인에 필요한 변경 동작과 기대 결과를 scopeReason에 적고, 이를 직접 단언하는 검사를 required로 지정하세요.
+전체 alembic check, FE type-check처럼 변경 밖의 기존 오류도 보고하는 필수 명령은 원래 명령을 유지하세요.
+동일한 동작을 직접 검증하는 별도 required 검사에 고유 id를 주고 전체 명령의 scopeChecks에 그 id들을 적으세요.
+예를 들어 실제 마이그레이션 뒤 변경 열의 타입·기본값·nullable을 ORM과 대조하거나, 같은 tsconfig의 컴파일에
+변경 파일이 모두 포함됐고 타입 검사가 끝났음을 확인하고 변경 범위 진단을 검사하세요. 새 오류는 전체 검사에서도 차단됩니다.
+단순 왕복·인접 vitest·오류 줄을 무조건 무시하는 명령은 대체 근거가 아닙니다.
+배포 파일은 내용 대조와 대상 OS 동작을 별도 항목으로 만드세요. 같은 head 소스에서 독립 재생성한 ZIP 전체 또는
+바이너리를 배포물과 비교하는 required 명령에만 artifactPaths로 실제 저장소 경로 배열을 적고 고유 id를 부여하세요.
+동봉 해시 일치나 바이너리 내 문자열 검색은 내용 대조나 실행의 근거가 아닙니다. 배포 파일의 설치·업데이트처럼
+플랫폼에 의존하는 핵심 동작은 해당 파일로 그 동작을 실제 수행하는 같은 head의 대상 OS CI가 있는지 워크플로까지 확인하세요.
+해당 CI가 있으면 별도 required 검사에 nativeArtifact로 배포 파일의 정확한 경로, ciChecks와 ciReason으로 대상 OS와 동작의 근거를 지정하세요.
+실행할 수 없으면 limitations에 대상 OS, 산출물, 미확인 동작을 한 문장으로 적으세요.
 작업 디렉터리는 /work이고 모든 shell은 bash -e -o pipefail입니다.
 Node/npm, Python, pip, uv, Chromium과 /opt/review-browser/node_modules/playwright가 제공됩니다.
 Python/pip는 /opt/review-python의 독립 환경이고 uv도 PATH에 있습니다.

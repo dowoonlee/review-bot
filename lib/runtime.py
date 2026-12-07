@@ -194,34 +194,62 @@ def _prompt_evidence(evidence):
     return compact
 
 
+def scoped_baselines(tests):
+    """Passed local checks explicitly planned to prove a broad check's changed behaviour."""
+    passed = {t['id']: t.get('name') or t['id'] for t in tests if t.get('id') and t.get('required', True)
+              and t.get('source') != 'ci' and validation.satisfied(t) and not t.get('scopeChecks')
+              and (t.get('requiredCases') or all(c.get('status') == 'passed' for c in t.get('cases', [])))}
+    return {t['id']: [passed[i] for i in t['scopeChecks']] for t in tests
+            if t.get('id') and t.get('status') == 'baseline' and t.get('failureKind', 'test') == 'test'
+            and not t.get('cases') and not t.get('requiredCases') and t.get('scopeChecks')
+            and all(i in passed for i in t['scopeChecks'])}
+
+
 def approval_block(evidence):
     if not evidence or evidence.get('status') == 'disabled':
         return ''
     if evidence.get('status') != 'complete':
-        return '로컬 실행 검증이 완료되지 않아 승인하지 않습니다.'
+        details = ' '.join(evidence.get('limitations') or [])
+        return ('로컬 실행 검증이 완료되지 않아 승인하지 않습니다. ' + details).rstrip()
     if evidence.get('limitations'):
-        return '실행 검증의 미확인 경로가 남아 있어 승인하지 않습니다.'
+        return '필수 동작 미검증 — ' + ' '.join(evidence['limitations'])
     tests = evidence.get('tests') or []
     # baseline 은 base 에서도 같은 명령이 실패한 것 — 이 PR 의 실패가 아니다. 다만
     # 그것만 있고 통과한 테스트가 하나도 없으면 PR 을 뒷받침하는 근거도 없는 것이다.
     # An optional command that selected nothing or could not run (plan error) verified
     # nothing and signals nothing about the product; it is reported, not blocking.
     # Neither is an optional formatter check that found unformatted files.
-    if any(t.get('status') not in ('passed', 'baseline') and
-           not (not t.get('required', True) and
-                (t.get('failureKind') == 'plan' or validation.format_only_failure(t))) for t in tests):
-        return '관련 로컬 테스트가 실패하거나 완료되지 않아 승인하지 않습니다.'
+    blocked = []
+    for test in tests:
+        if test.get('status') in ('passed', 'baseline'):
+            continue
+        if not test.get('required', True) and (
+                test.get('failureKind') == 'plan' or validation.format_only_failure(test)):
+            continue
+        if test.get('nativeArtifact') and test.get('status') == 'not_run':
+            blocked.append('%s — %s' % (test['nativeArtifact'], test.get('scopeReason') or test['name']))
+            continue
+        name = test.get('name') or test.get('id') or '이름 없는 검사'
+        blocked.append('%s (%s)' % (name, test.get('status') or '상태 미상'))
+    if blocked:
+        return '관련 로컬 테스트가 실패하거나 완료되지 않아 승인하지 않습니다. ' + ', '.join(blocked)
     missing_checks = []
     # A rewrite of a check keeps the check's name (lib/validation.preserve runs it beside
     # the original). When the original command fails identically on base and the
     # rewrite passes, the check has its evidence; the original says nothing about this PR.
-    passed_names = {t.get('name') for t in tests if t.get('status') == 'passed'}
+    passed_names = {t.get('name') for t in tests if t.get('required', True) and validation.satisfied(t)}
+    scoped = scoped_baselines(tests)
     for test in tests:
         if not test.get('required', True):
             continue
         if (test.get('status') == 'baseline' and not test.get('cases') and
-                test.get('name') in passed_names):
-            continue
+                not test.get('requiredCases')):
+            links = test.get('scopeChecks')
+            if test.get('id') in scoped:
+                continue
+            if (not links and test.get('failureKind') in ('plan', 'environment', 'infrastructure')
+                    and test.get('name') in passed_names):
+                continue
         name = test.get('name') or test.get('id') or '이름 없는 검사'
         reason = test.get('scopeReason')
         context = name + (' — ' + reason if reason else '')
@@ -358,7 +386,7 @@ def _run_test(container, spec, cfg, environment=None):
     environment = {**obligations.test_environment(spec, container.environment), **(environment or {})}
     result = container.shell(spec['command'], cfg.get('testTimeoutSec', 900), check=False, environment=environment or None,
                              stage='테스트: ' + spec.get('name', ''))
-    result.update({k: spec[k] for k in ('id', 'name', 'command', 'required', 'requiredCases', 'scopeReason', 'report', 'requires', 'covers') if k in spec})
+    result.update({k: spec[k] for k in ('id', 'name', 'command', 'required', 'requiredCases', 'scopeReason', 'report', 'requires', 'covers', 'scopeChecks', 'artifactPaths') if k in spec})
     report = spec.get('report')
     if report:
         destination = container.directory / ('junit-' + uuid.uuid4().hex + '.xml')
@@ -470,6 +498,26 @@ def _failure_signature(output):
     return lines
 
 
+def _ruff_format_signature(test):
+    """Compare paths only when Ruff reported a complete format-check failure."""
+    if test.get('exitCode') != 1:
+        return set()
+    lines = (test.get('output') or '').strip().splitlines()
+    if not lines:
+        return set()
+    summary = re.fullmatch(r'(\d+) files? would be reformatted(?:, \d+ files? already formatted)?', lines[-1])
+    if not summary:
+        return set()
+    paths = set()
+    for line in lines[:-1]:
+        if line == 'All checks passed!':
+            continue
+        if not line.startswith('Would reformat: '):
+            return set()
+        paths.add(line)
+    return paths if len(paths) == int(summary[1]) else set()
+
+
 def _compare_outputs(head, base):
     """A command without a JUnit report (type-check, build) is pre-existing when base fails
     with the same errors. Every error line of head must already be in base's output; a new
@@ -477,10 +525,16 @@ def _compare_outputs(head, base):
     """
     if not base.get('exitCode'):
         return
-    signature = _failure_signature(head.get('output'))
+    command = (head.get('command') or '').split('&&')[-1]
+    if (re.search(r'(?:^|\s)ruff\s+format\s+[^;&|]*--check\b', command)
+            and 'Would reformat: ' in (head.get('output') or '')):
+        signature = _ruff_format_signature(head)
+        previous = _ruff_format_signature(base)
+    else:
+        signature = _failure_signature(head.get('output'))
+        previous = _failure_signature(base.get('output'))
     if not signature:
         return
-    previous = _failure_signature(base.get('output'))
     if not signature <= previous:
         return
     head['status'] = 'baseline'
@@ -506,7 +560,7 @@ def ci_replaces(meta, test):
     (requires) is never replaced: the planner names nearby checks such as a graph
     validator as supporting evidence, and ciReason is prose the bot cannot verify.
     """
-    if test.get('covers') or test.get('requires'):
+    if test.get('covers') or test.get('requires') or test.get('artifactPaths'):
         return False
     return ci_covers(meta, test.get('ciChecks'), test.get('ciReason'))
 
@@ -710,6 +764,7 @@ def _check_plan(plan, files, cwd):
             not isinstance(plan.get('tests'), list) or
             not isinstance(plan.get('scenarios'), list) or
             not isinstance(plan.get('limitations'), list) or
+            any(not isinstance(item, str) for item in plan['limitations']) or
             any(not isinstance(plan.get(k), str) for k in ('setup', 'start', 'browser'))):
         raise ExecutionError('실행 계획 형식이 불완전합니다')
     for test in plan['tests']:
@@ -739,6 +794,7 @@ def _check_plan(plan, files, cwd):
             raise ExecutionError('covers는 문자열 배열이어야 합니다')
         if test.get('requiredCases') and not test.get('scopeReason'):
             raise ExecutionError('requiredCases를 지정하면 scopeReason에 필수·제외 범위의 근거를 적으세요')
+    _check_evidence_links(plan, files)
     if plan['testsApplicable'] and not any(t.get('required', True) for t in plan['tests']):
         raise ExecutionError('변경 핵심 테스트 계획이 없습니다')
     if plan.get('_meta', {}).get('salvaged'):
@@ -747,6 +803,25 @@ def _check_plan(plan, files, cwd):
     gaps = obligations.plan_gaps(plan, obligations.required_checks(files, cwd))
     if gaps:
         raise ExecutionError('변경 유형별 필수 검증이 계획에 없습니다: ' + '; '.join(gaps))
+
+
+def _check_evidence_links(plan, files):
+    tests = plan.get('tests', [])
+    ids = {t.get('id') for t in tests if t.get('id') and t.get('required', True) and not t.get('scopeChecks')}
+    changed = {f.get('filename') for f in files if f.get('status') != 'removed'}
+    for test in tests:
+        if 'nativeArtifact' in test and (
+                not isinstance(test['nativeArtifact'], str) or test['nativeArtifact'] not in changed
+                or not isinstance(test.get('ciChecks'), list) or not test['ciChecks'] or not test.get('ciReason')
+                or test.get('covers') or test.get('requires') or not test.get('required', True)):
+            raise ExecutionError('nativeArtifact에는 배포 파일 경로와 대상 OS CI 검증 근거가 필요합니다')
+        for key, allowed in [('scopeChecks', ids), ('artifactPaths', changed)]:
+            if key not in test:
+                continue
+            values = test[key]
+            if (not test.get('id') or not test.get('scopeReason') or not isinstance(values, list) or not values or
+                    any(not isinstance(v, str) or v not in allowed for v in values)):
+                raise ExecutionError('%s: %s의 검증 범위 또는 참조 대상이 올바르지 않습니다' % (test['name'], key))
 
 
 def _browser_script(body, locale='ko-KR', soft=False):
@@ -1419,6 +1494,7 @@ def _checked_plan(meta, files, cwd, cfg, requirements, previous, status, directo
             try:
                 plan, required = validation.preserve(plan, previous)
                 validate_services(plan)
+                _check_evidence_links(plan, files)
             except (ExecutionError, validation.ContractError) as exc:
                 exc.plan = plan
                 raise
@@ -1549,6 +1625,10 @@ def _collect_once(meta, files, cwd, cfg, progress=None, env=None, previous=None,
         unstarted = {t.get('id') for t in (previous.get('baseline') or {}).get('tests') or []
                      if t.get('failureKind') == 'plan'}
         for test in plan['tests']:
+            if test.get('nativeArtifact'):
+                state = 'passed' if ci_replaces(meta, test) else 'not_run'
+                evidence['tests'].append(dict(test, status=state, source='ci'))
+                continue
             old = outcomes.get(test['id'])
             if old and same_environment and old.get('status') == 'failed' and validation.failure_kind(old) == 'test':
                 kept = dict(old, **test, reused=True)
@@ -1750,6 +1830,15 @@ def collect(meta, files, cwd, cfg, progress=None, env=None, previous=None):
                        (evidence.get('browser', {}).get('status') == 'failed' and
                         validation.failure_kind(evidence['browser'], browser=True) in ('plan', 'infrastructure')) or
                        bool((evidence.get('visual') or {}).get('missing')))
+        if attempt == 0 and not recoverable and evidence.get('plan') and not evidence.get('limitations'):
+            broad = [t for t in evidence.get('tests', []) if t.get('required', True)
+                     and t.get('status') == 'baseline' and not t.get('cases') and not t.get('scopeChecks')
+                     and re.search(r'\balembic check\b|\btype-check\b|\btsc\b', t.get('command', ''))]
+            if broad and approval_block(evidence):
+                diagnostic += ('\n전체 검사의 기존 실패만으로 변경 범위 통과를 확인할 수 없습니다. 원래 명령을 유지하고 '
+                               '변경 동작을 직접 검증하는 별도 required 검사를 scopeChecks로 연결하세요: '
+                               + ', '.join(t['name'] for t in broad))
+                recoverable = True
         if not recoverable:
             break
         previous = _carried(previous, evidence)

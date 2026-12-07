@@ -41,6 +41,74 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(self.bot['_guard_event']('APPROVE', [nit], {'runtime': GOOD}, self.cfg, 'none'), ('APPROVE', ''))
         self.assertIn('선택적 개선', self.bot['_comment_body'](nit))
 
+    def test_10395_only_direct_scope_checks_can_cover_required_baselines(self):
+        broad = [{'id': name, 'name': name, 'status': 'baseline', 'scopeChecks': [scope]}
+                 for name, scope in [('alembic check', 'orm-columns'), ('FE type-check', 'changed-ts')]]
+        targets = [{'id': scope, 'status': 'passed', 'required': True}
+                   for scope in ('orm-columns', 'changed-ts')]
+        def guard(tests):
+            return self.bot['_guard_event']('APPROVE', [], {'runtime': dict(GOOD, tests=tests)}, self.cfg)
+        self.assertEqual(guard(broad + targets), ('APPROVE', ''))
+        self.assertIn('FE type-check', guard(broad + targets[:1] + [dict(targets[1], id='vitest')])[1])
+        self.assertEqual(guard(broad + targets[:1] + [dict(targets[1], source='ci')])[0], 'COMMENT')
+        self.assertEqual(guard(broad + targets[:1] + [dict(targets[1], cases=[
+            {'id': 'old', 'status': 'passed'}, {'id': 'changed', 'status': 'skipped'}])])[0], 'COMMENT')
+        self.assertEqual(guard([dict(broad[0], status='failed'), broad[1]] + targets)[0], 'COMMENT')
+
+    def test_scoped_recovery_replans_once_and_preserves_original_checks(self):
+        original = {'id': 'orm', 'name': 'ORM', 'command': 'alembic check', 'required': True,
+                    'scopeReason': 'compare the two changed columns'}
+        head = dict(GOOD, tests=[dict(original, status='baseline', failureKind='test')],
+                    plan={'tests': [original], 'scenarios': []})
+        columns = dict(id='columns', name='compare changed columns', command='pytest test_columns.py',
+                       required=True, status='passed')
+        plan = dict(head['plan'], tests=[dict(original, scopeChecks=['columns']), columns])
+        runtime._check_evidence_links(plan, [])
+        with self.assertRaises(runtime.ExecutionError):
+            runtime._check_evidence_links(dict(plan, tests=plan['tests'][:1]), [])
+        with self.assertRaises(validation.ContractError):
+            validation.preserve(dict(plan, tests=[dict(plan['tests'][0], command='true',
+                                                       repairReason='narrow scope'), columns]), head)
+        preserved, _ = validation.preserve(plan, head)
+        self.assertEqual(preserved['tests'][0]['command'], 'alembic check')
+        passed = dict(head, tests=[dict(preserved['tests'][0], status='baseline'), columns])
+        with mock.patch.object(runtime, '_collect_once', side_effect=[head, passed]) as collect:
+            result = runtime.collect(META, [], '.', {}, env={})
+        self.assertIn('scopeChecks', collect.call_args.args[0]['_runtime_retry']['failures'])
+        self.assertFalse(runtime.approval_block(result))
+
+    def test_12095_zip_content_proof_does_not_cover_windows_installation(self):
+        path = 'downloads/browser.zip'
+        exe = 'windows/x64/host.exe'
+        tests = [dict(GOOD['tests'][0], id='zip-content', artifactPaths=[path])]
+        missing = 'Windows x64 배포 EXE의 설치 후 자동 업데이트를 실행하지 못했습니다.'
+        evidence = dict(GOOD, tests=tests, limitations=[missing])
+        payload = {'runtime': evidence, 'ci_evidence': {'sha': 'head'},
+                   'artifactEvidence': {path: 'zip-content', exe: 'zip-content'},
+                   'coverage': {'complete': False, 'planned': 3, 'completed': 3,
+                                'unavailable': [{'path': p, 'reason': '바이너리 diff'} for p in (path, exe)]}}
+        for event in ('APPROVE', 'COMMENT'):
+            verdict, reason = self.bot['_guard_event'](event, [], payload, self.cfg)
+            self.assertEqual(verdict, 'COMMENT')
+            self.assertIn(missing, reason)
+        self.assertIn(exe, policy.coverage_block(payload))
+        self.assertNotIn(path, policy.coverage_block(payload))
+        # Rebuilding an identical EXE only closes the native gap with the corresponding OS run.
+        rebuilt = dict(tests[0], id='rebuilt-exe', artifactPaths=[exe])
+        os_run = dict(id='target-os', nativeArtifact=exe, required=True, source='ci', status='passed',
+                      ciChecks=['install on Windows'], ciReason='installed and updated the packaged EXE')
+        native = dict(payload, artifactEvidence={exe: 'rebuilt-exe'}, runtime=dict(evidence, tests=[rebuilt, os_run]))
+        self.assertNotIn(exe, policy.artifact_checks(native))
+        native['ci_evidence'] = dict(sha='head', state='success',
+                                     checks=[dict(name='install on Windows', conclusion='SUCCESS')])
+        self.assertIn(exe, policy.artifact_checks(native))
+        payload['coverage']['unavailable'].pop()
+        self.assertFalse(policy.coverage_block(payload))
+        for change in ({'status': 'failed'}, {'source': 'ci'}, {'artifactPaths': []}):
+            altered = dict(payload, runtime=dict(evidence, tests=[dict(tests[0], **change)]))
+            self.assertIn(path, policy.coverage_block(altered))
+        self.assertIn(path, policy.coverage_block(dict(payload, ci_evidence={'sha': 'old'})))
+
     def test_guarded_summary_leads_with_final_decision(self):
         body = self.bot['_summary_body']({}, [], [], {
             'event': 'COMMENT', 'reason': '승인을 막을 공백이 없습니다.',
@@ -282,6 +350,29 @@ class TestEvidenceTests(unittest.TestCase):
         head = {'status': 'failed', 'exitCode': 1, 'output': 'done\n'}
         runtime.compare_cases(head, {'status': 'failed', 'exitCode': 1, 'output': 'done\n'})
         self.assertEqual(head['status'], 'failed')
+
+    def test_ruff_format_in_combined_check_compares_the_reported_paths(self):
+        command = 'cd service && uv run --locked ruff check app && uv run --locked ruff format --check app'
+
+        def run(path, formatted):
+            return {'name': 'ruff', 'command': command, 'status': 'failed', 'required': False,
+                    'exitCode': 1, 'output': f'All checks passed!\nWould reformat: {path}\n'
+                    f'1 file would be reformatted, {formatted} files already formatted\n'}
+
+        base = run('app/mail.py', 99)
+        head = run('app/mail.py', 100)
+        runtime.compare_cases(head, base)
+        self.assertEqual(head['status'], 'baseline')
+        self.assertFalse(runtime.approval_block(dict(GOOD, tests=[{'status': 'passed'}, head])))
+
+        for head in (run('app/new.py', 100),
+                     dict(run('app/mail.py', 100), output='All checks passed!\nWould reformat: app/mail.py'),
+                     dict(run('app/mail.py', 100), output='app/mail.py:1:1: F401 unused import'),
+                     dict(run('app/mail.py', 100), exitCode=2)):
+            with self.subTest(head=head):
+                runtime.compare_cases(head, base)
+                self.assertEqual(head['status'], 'failed')
+                self.assertIn('ruff (failed)', runtime.approval_block(dict(GOOD, tests=[{'status': 'passed'}, head])))
 
     def test_session_failure_with_every_case_passing_is_compared_by_output(self):
         # #9854: all five cases passed, but a background thread tripped the repository's

@@ -816,6 +816,7 @@ def judge(meta, payload, findings, allowed_events, model="sonnet", timeout=180, 
             "placements": places,
             "dispositions": dispositions,
             "dropReasons": drop_reasons,
+            "artifactEvidence": out.get("artifactEvidence") if isinstance(out.get("artifactEvidence"), dict) else {},
             "coverageExceptions": out.get('coverageExceptions') if isinstance(out.get('coverageExceptions'), dict) else {},
             "cost_usd": (out.get("_meta") or {}).get("cost_usd")}
 

@@ -1,5 +1,7 @@
 """Merge decisions: priority describes impact; disposition describes required action."""
 
+from lib import validation
+
 DISPOSITIONS = ('required', 'optional', 'uncertain')
 
 
@@ -86,10 +88,40 @@ def finding_block(event, findings):
     return ''
 
 
+def artifact_checks(payload):
+    """A planned content comparison must pass and the judge must confirm its scope."""
+    evidence = payload.get('runtime') or {}
+    ci = payload.get('ci_evidence') or {}
+    if evidence.get('status') != 'complete' or not evidence.get('sha') or evidence['sha'] != ci.get('sha'):
+        return {}
+    tests = {t['id']: t for t in evidence.get('tests', []) if t.get('id')}
+    # A reproducible native build proves the bytes, but the Linux runner cannot
+    # establish target-OS behaviour. Require the separately mapped green OS job.
+    from lib.runtime import ci_replaces
+    meta = {'headRefOid': evidence['sha'], '_ci_evidence': ci}
+    native_runs = {t['nativeArtifact'] for t in tests.values() if t.get('nativeArtifact')
+                   and t.get('source') == 'ci' and t.get('status') == 'passed' and ci_replaces(meta, t)}
+    verified = {}
+    for path, test_id in (payload.get('artifactEvidence') or {}).items():
+        test = tests.get(test_id) if isinstance(test_id, str) else None
+        if not path.lower().endswith('.zip') and path not in native_runs:
+            continue
+        if (test and path in (test.get('artifactPaths') or []) and test.get('required', True)
+                and test.get('source') != 'ci' and validation.satisfied(test)
+                and all(c.get('status') == 'passed' for c in test.get('cases', []))):
+            verified[path] = test.get('name') or test_id
+    return verified
+
+
 def coverage_block(payload):
     coverage = payload.get('coverage') or {}
-    if coverage.get('unavailable'):
-        return '확인하지 못한 diff가 있어 승인하지 않습니다.'
+    unavailable = coverage.get('unavailable') or []
+    verified = artifact_checks(payload) if unavailable else {}
+    missing = [item if isinstance(item, str) else item.get('path') or '?' for item in unavailable
+               if not isinstance(item, dict) or item.get('reason') != '바이너리 diff' or item.get('path') not in verified]
+    if missing:
+        return '검토 근거가 없는 변경 파일 — ' + ', '.join(missing)
+
     errors = payload.get('errors') or []
     exceptions = payload.get('coverageExceptions') or {}
     tasks = (payload.get('_meta') or {}).get('agents') or {}
@@ -104,7 +136,9 @@ def coverage_block(payload):
                 any(t not in tasks or tasks[t].get('error') or tasks[t].get('salvaged')
                     for t in covered_by)):
             return '실패한 리뷰의 필수 검토 범위를 보완하지 못해 승인하지 않습니다.'
-    if coverage and not coverage.get('complete') and not errors:
+    if coverage and not coverage.get('complete') and not errors and not (
+            unavailable and coverage.get('planned') and coverage.get('planned') == coverage.get('completed')
+            and coverage.get('integrationPlanned') == coverage.get('integrationCompleted')):
         return '미완료 검토 범위가 있어 승인하지 않습니다.'
     return ''
 
