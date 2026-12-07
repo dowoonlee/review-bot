@@ -633,6 +633,35 @@ class RejudgeTests(unittest.TestCase):
         self.prepare.assert_not_called()
         self.assertFalse(result['posted'])
 
+    def switch_mode_during_judgment(self, initial_dry_run, updated_dry_run):
+        path = Path(self.temp.name) / 'custom-config.json'
+        self.cfg['_config_path'] = str(path)
+        self.cfg['post']['dryRun'] = initial_dry_run
+
+        def write_mode(dry_run):
+            path.write_text(json.dumps({'post': {'dryRun': dry_run}}), encoding='utf-8')
+
+        write_mode(initial_dry_run)
+        self.stack.enter_context(mock.patch.object(store, 'DRAFTS', self.temp.name))
+
+        def judge(*args, **kwargs):
+            write_mode(updated_dry_run)
+            return self.judge.return_value
+
+        self.judge.side_effect = judge
+        return self.process()
+
+    def test_enabling_auto_post_during_review_posts_current_result(self):
+        result = self.switch_mode_during_judgment(True, False)
+        self.assertTrue(result['posted'])
+        self.post.assert_called_once()
+
+    def test_switching_to_draft_during_review_keeps_current_result(self):
+        result = self.switch_mode_during_judgment(False, True)
+        self.assertTrue(result['draft'])
+        self.assertFalse(result['posted'])
+        self.post.assert_not_called()
+
     def test_changes_only_mode_drafts_everything_but_request_changes(self):
         self.cfg['post']['autoPost'] = 'changes'
         self.stack.enter_context(mock.patch.object(store, 'DRAFTS', self.temp.name))

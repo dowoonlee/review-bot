@@ -678,6 +678,18 @@ def _cleanup_worktree(base, path, ref, result):
             _log('워크트리 정리 미완료 — ' + error)
 
 
+def _current_post_mode(cfg):
+    # 한 틱이 오래 걸리므로 게시 모드는 시작 때 읽은 설정에 고정하지 않는다.
+    config_path = cfg.get("_config_path")
+    if config_path is None:
+        return cfg_mod.post_mode(cfg)
+    try:
+        return cfg_mod.post_mode(cfg_mod.load(config_path))
+    except SystemExit as e:
+        _log("  게시 모드 확인 실패 — 초안 모드 적용: %s" % e)
+        return "draft"
+
+
 def process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge=False):
     usage.begin(pr["repo"], pr["number"])
     try:
@@ -756,7 +768,7 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
         return dict(result, skipped="검증 대기 — CI 상태 변화 없음")
     if not force and not cached and store.already_done(state, repo, number, sha,
                                         rcfg.get("rereviewOnNewCommits", True),
-                                        cfg_mod.post_mode(cfg) != "auto",
+                                        _current_post_mode(cfg) != "auto",
                                         requested_at=result["requestedAt"]):
         return dict(result, skipped="이미 리뷰함")
 
@@ -1166,7 +1178,7 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
     # 사람이 방향을 정한 재리뷰는 자동 게시 모드여도 초안으로 남긴다 — 그 방향으로
     # 나간다는 것을 게시 확인 창에서 한 번 더 보게 한다. "변경 요청만 게시" 모드에서는
     # 변경 요청이 아닌 판정(승인·코멘트)도 초안으로 남긴다.
-    mode = cfg_mod.post_mode(cfg)
+    mode = _current_post_mode(cfg)
     if mode == "draft" or intent or (mode == "changes" and verdict["event"] != "REQUEST_CHANGES"):
         path = store.draft_path(repo, number)
         with open(path, "w", encoding="utf-8") as fp:
@@ -3376,7 +3388,11 @@ def main():
     if not getattr(args, "fn", None):
         ap.print_help()
         return 0
-    return args.fn(args, {} if args.cmd == 'update' else cfg_mod.load(args.config))
+    cfg = {} if args.cmd == "update" else cfg_mod.load(args.config)
+    if args.cmd in ("tick", "review"):
+        cfg = dict(cfg, _config_path=os.path.abspath(
+            args.config or os.path.join(cfg_mod.ROOT, "config.json")))
+    return args.fn(args, cfg)
 
 
 if __name__ == "__main__":
