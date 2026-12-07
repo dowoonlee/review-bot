@@ -692,6 +692,21 @@ struct DraftDetailView: View {
             .buttonStyle(.borderedProminent)
             .disabled(store.publishBlocked(draft.repo, draft.number))
             .help(publishHelp)
+            // 코멘트는 승인도 차단도 아니다 — 사람이 이어서 봐야 한다는 안내를 본문 맨
+            // 위에 싣는다. 승인·변경 요청 초안에서는 꺼진 채 눌리지 않는다.
+            Toggle(isOn: Binding(
+                get: { draft.humanCheckOn },
+                set: { on in Task { await store.setDraftHumanCheck(draft, on) } })) {
+                Label("사람 확인", systemImage: "person.fill.checkmark")
+            }
+            .toggleStyle(.button)
+            .controlSize(.small)
+            .disabled(!draft.canMarkHumanCheck || store.draftLocked(draft.repo, draft.number))
+            .help(draft.canMarkHumanCheck
+                  ? (draft.humanCheckOn
+                     ? "올라갈 본문 맨 위에 \"사람 확인 필요\" 안내가 들어 있습니다 — 다시 누르면 뺍니다"
+                     : "올라갈 본문 맨 위에 \"사람 확인 필요\" 안내를 넣습니다. 게시 전까지 GitHub 에는 아무것도 올라가지 않습니다.")
+                  : "코멘트로 게시할 때만 쓸 수 있습니다")
             if case .waiting = store.publishSlot(draft.repo, draft.number) {
                 Button { store.cancelPublish(draft.repo, draft.number) } label: {
                     Label("대기 취소", systemImage: "xmark.circle")

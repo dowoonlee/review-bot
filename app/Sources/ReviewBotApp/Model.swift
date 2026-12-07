@@ -434,6 +434,7 @@ struct DraftPayload: Decodable, Sendable, Identifiable {
     var costUSD: Double?
     var at: String?
     var overridden: DraftOverride?   // 사용자가 판정과 다른 이벤트로 바꿨을 때 원래 판정
+    var humanCheck: Bool?            // 본문 맨 위에 "사람 확인 필요" 안내를 실었는가 (코멘트 초안만)
     var requestedBy: String?         // 나에게 리뷰를 요청한 사람. 이 필드 이전의 초안에는 없다.
     var author: String?              // PR 작성자
 
@@ -442,6 +443,9 @@ struct DraftPayload: Decodable, Sendable, Identifiable {
 
     /// 게시될 이벤트. 봇과 같은 규칙으로, 비어 있으면 코멘트다.
     var effectiveEvent: String { event ?? "COMMENT" }
+    /// "사람 확인" 안내는 코멘트로 나갈 초안에만 붙일 수 있다 — 봇과 같은 규칙.
+    var canMarkHumanCheck: Bool { effectiveEvent == "COMMENT" }
+    var humanCheckOn: Bool { canMarkHumanCheck && humanCheck == true }
     /// 사람이 읽고 다른 이벤트로 올리기로 할 수 있다 — 지금 이벤트를 뺀 나머지.
     /// `review-bot drafts event` 가 받는 순서와 같다.
     static let events = ["APPROVE", "COMMENT", "REQUEST_CHANGES"]
@@ -460,7 +464,7 @@ struct DraftPayload: Decodable, Sendable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case repo, number, title, sha, account, event, reason, body, botVersion
-        case comments, inline, demoted, dropped, at, requestedBy, author
+        case comments, inline, demoted, dropped, at, requestedBy, author, humanCheck
         case costUSD = "cost_usd"
         case overridden = "override"
     }

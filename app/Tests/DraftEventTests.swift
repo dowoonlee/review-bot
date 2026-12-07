@@ -43,6 +43,19 @@ final class DraftEventTests: XCTestCase {
         XCTAssertNil(legacy.author)
     }
 
+    func testHumanCheckBelongsToCommentDraftsOnly() throws {
+        let plain = try decode(["repo": "o/r", "number": 1])
+        XCTAssertTrue(plain.canMarkHumanCheck)
+        XCTAssertFalse(plain.humanCheckOn)
+
+        let marked = try decode(["repo": "o/r", "number": 1, "event": "COMMENT", "humanCheck": true])
+        XCTAssertTrue(marked.humanCheckOn)
+
+        let approve = try decode(["repo": "o/r", "number": 1, "event": "APPROVE", "humanCheck": true])
+        XCTAssertFalse(approve.canMarkHumanCheck)
+        XCTAssertFalse(approve.humanCheckOn)
+    }
+
     func testEventLabelsMatchTheBot() {
         XCTAssertEqual(eventLabel("APPROVE"), "승인")
         XCTAssertEqual(eventLabel("COMMENT"), "코멘트")

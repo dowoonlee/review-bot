@@ -139,3 +139,43 @@ class DraftIntentTests(DraftReconciliationTests):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class DraftHumanCheckTests(DraftEventTests):
+    def draft(self, number, event='COMMENT'):
+        path = super().draft(number, event)
+        data = json.loads(path.read_text())
+        data['body'] = '요약 본문'
+        path.write_text(json.dumps(data))
+        return path
+
+    def test_comment_draft_gets_the_note_on_top_and_loses_it_again(self):
+        path = self.draft(1)
+        draft = drafts.set_human_check('o/r', 1, True)
+        self.assertTrue(draft['humanCheck'])
+        self.assertEqual(draft['body'], drafts.HUMAN_CHECK_NOTE + '\n\n요약 본문')
+        self.assertEqual(path.with_suffix('.md').read_text(),
+                         '<!-- event: COMMENT -->\n%s\n\nreport' % drafts.HUMAN_CHECK_NOTE)
+        drafts.set_human_check('o/r', 1, True)                     # 두 번 눌러도 한 번만 실린다
+        self.assertEqual(json.loads(path.read_text())['body'].count(drafts.HUMAN_CHECK_NOTE), 1)
+        draft = drafts.set_human_check('o/r', 1, False)
+        self.assertNotIn('humanCheck', draft)
+        self.assertEqual(draft['body'], '요약 본문')
+        self.assertEqual(path.with_suffix('.md').read_text(), '<!-- event: COMMENT -->\nreport')
+
+    def test_only_comment_drafts_take_the_note(self):
+        path = self.draft(1, 'APPROVE')
+        with self.assertRaises(ValueError):
+            drafts.set_human_check('o/r', 1, True)
+        self.assertEqual(json.loads(path.read_text())['body'], '요약 본문')
+        drafts.set_human_check('o/r', 1, False)                    # 끄는 것은 언제나 된다
+
+    def test_switching_away_from_comment_drops_the_note(self):
+        path = self.draft(1)
+        drafts.set_human_check('o/r', 1, True)
+        draft = drafts.set_event('o/r', 1, 'APPROVE')
+        self.assertNotIn('humanCheck', draft)
+        self.assertEqual(draft['body'], '요약 본문')
+        self.assertEqual(path.with_suffix('.md').read_text(), '<!-- event: APPROVE -->\nreport')
+        self.assertNotIn('humanCheck', drafts.set_event('o/r', 1, 'COMMENT'))   # 되돌려도 저절로 켜지지 않는다
+

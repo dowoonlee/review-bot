@@ -1443,6 +1443,8 @@ def cmd_publish(args, cfg):
 def cmd_drafts(args, cfg):
     if getattr(args, "action", None) == "event":
         return cmd_draft_event(args, cfg)
+    if getattr(args, "action", None) == "human-check":
+        return cmd_draft_human_check(args, cfg)
     for error in drafts_mod.reconcile(cfg):
         _log(error)
     drafts = store.pending_drafts()
@@ -1481,6 +1483,25 @@ def cmd_draft_event(args, cfg):
           EVENT_LABEL.get(draft.get("event"), draft.get("event")), draft.get("reason") or ""))
     if draft.get("event") == "APPROVE" and cfg["post"].get("approveNeedsGreenCi", True):
         print("CI 가 실패했거나 진행 중이면 게시 때 코멘트로 내려갑니다.")
+    return 0
+
+
+def cmd_draft_human_check(args, cfg):
+    """코멘트 초안 본문에 "사람 확인 필요" 안내를 넣거나 뺀다 — 게시 전의 파일만 고친다."""
+    repo, number = _parse_target(args.target)
+    with store.pr_lock(repo, number) as owned:
+        if not owned:
+            _log(PR_BUSY)
+            return 1
+        try:
+            draft = drafts_mod.set_human_check(repo, number, args.state == "on")
+        except FileNotFoundError:
+            _log("게시할 초안이 없습니다 (%s#%s)" % (repo, number))
+            return 1
+        except (ValueError, OSError) as e:
+            _log("초안을 고치지 못했습니다: %s" % e)
+            return 1
+    print("%s#%s · 사람 확인 안내 %s" % (repo, number, "넣음" if draft.get("humanCheck") else "뺌"))
     return 0
 
 
@@ -3363,6 +3384,9 @@ def main():
     de = da.add_parser("event", help="초안의 리뷰 이벤트를 바꾼다 (게시 전, GitHub 에는 안 나감)")
     de.add_argument("target")
     de.add_argument("event", choices=list(drafts_mod.EVENTS))
+    dh = da.add_parser("human-check", help="코멘트 초안 본문에 '사람 확인 필요' 안내를 넣거나 뺀다")
+    dh.add_argument("target")
+    dh.add_argument("state", choices=["on", "off"])
     dr.set_defaults(fn=cmd_drafts)
     fg = sub.add_parser("forget")
     fg.add_argument("target", nargs="?", help="owner/repo#123 — 그 PR 의 이력")

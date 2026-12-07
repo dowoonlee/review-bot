@@ -767,6 +767,11 @@ final class BotStore {
                   label: "\(eventLabel(event))(으)로 변경")
     }
 
+    func setDraftHumanCheck(_ draft: DraftPayload, _ on: Bool) async {
+        await run(["drafts", "human-check", "\(draft.repo)#\(draft.number)", on ? "on" : "off"],
+                  label: on ? "사람 확인 안내 넣기" : "사람 확인 안내 빼기")
+    }
+
     func tickNow() async { await runDetached(["tick"], label: "지금 틱") }
 
     // 이력 삭제. 처리 지문(reviewed.json)은 건드리지 않으므로 지웠다고 다시
