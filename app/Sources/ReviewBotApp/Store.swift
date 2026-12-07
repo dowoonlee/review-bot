@@ -784,8 +784,13 @@ final class BotStore {
         await run(["forget", "\(repo)#\(number)", "--artifacts"], label: "PR 로컬 자료 정리")
     }
 
-    func forgetAll() async {
-        await run(["forget", "--all"], label: "이력 전체 삭제")
+    func forgetAll() async -> String? {
+        guard let result = await run(["forget", "--all"], label: "이력 전체 삭제") else {
+            return "다른 작업이 진행 중입니다. 잠시 뒤 다시 시도해 주세요."
+        }
+        guard result.code != 0 else { return nil }
+        let message = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return message.isEmpty ? "삭제 명령이 종료 코드 \(result.code)로 실패했습니다." : message
     }
 
     /// 봇이 쉬고 있으면 바로 돌고, 다른 PR 을 보는 중이면 대기열에 들어간다.

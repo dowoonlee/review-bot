@@ -72,6 +72,22 @@ class CleanupTests(unittest.TestCase):
             cleanup.clean_pr('o/r', 1)
             self.assertTrue(sentinel.exists())
 
+    def test_clear_history_during_tick_keeps_fingerprints_and_later_runs(self):
+        bot = runpy.run_path(str(Path(__file__).resolve().parents[1]/'review-bot'))
+        args = SimpleNamespace(target=None, all=True, at=None, older_than=None, reset=False)
+        with mock.patch.object(store, 'LOCK', str(self.root/'tick.lock')), \
+                mock.patch.object(store, 'LOG', str(self.root/'runs.jsonl')):
+            fingerprints = store.load()
+            self.assertTrue(store.acquire_lock())
+            try:
+                self.assertEqual(bot['cmd_forget'](args, {}), 0)
+                self.assertEqual(store.read_runs(), [])
+                self.assertEqual(store.load(), fingerprints)
+                store.log_run({'repo': 'later/repo', 'number': 2})
+                self.assertEqual([r['repo'] for r in store.read_runs()], ['later/repo'])
+            finally:
+                store.release_lock()
+
     def test_busy_bot_refuses_cleanup(self):
         bot = runpy.run_path(str(Path(__file__).resolve().parents[1]/'review-bot'))
         args = SimpleNamespace(target='o/r#1', artifacts=True, dry_run=False, all=False,

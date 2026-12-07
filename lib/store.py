@@ -215,13 +215,22 @@ def read_day_log(day=None, max_lines=4000):
     return lines[-max_lines:]
 
 
+@contextmanager
+def runs_lock():
+    """Serialize appends and read-modify-write operations across file replacements."""
+    _ensure()
+    with open(LOG + ".lock", "a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        yield
+
+
 def log_run(record):
     _ensure()
     record = dict(record)
     from lib.paths import version
     record.setdefault('botVersion', version())
     record.setdefault("at", time.strftime("%Y-%m-%dT%H:%M:%S"))
-    with open(LOG, "a", encoding="utf-8") as f:
+    with runs_lock(), open(LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 

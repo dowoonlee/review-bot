@@ -1499,6 +1499,12 @@ def cmd_forget(args, cfg):
     if not (args.target or args.all or args.older_than):
         print("무엇을 지울지 정하세요 — <owner/repo#123> 또는 --all 또는 --older-than <일>")
         return 1
+    if args.all and not args.reset and not args.target and not args.older_than and not args.at:
+        with store.runs_lock():
+            removed = len(store.read_runs())
+            store.write_runs([])
+        print("이력 %d건 삭제 (남은 0건)" % removed)
+        return 0
     if not store.acquire_lock():
         _log("틱이 돌고 있습니다 — 끝난 뒤 다시 부르세요.")
         return 1
@@ -1510,36 +1516,38 @@ def cmd_forget(args, cfg):
                 if not owned:
                     _log(PR_BUSY)
                     return 1
-                report = cleanup.clean_pr(repo, number, reset=args.reset, preview=args.dry_run)
+                with store.runs_lock():
+                    report = cleanup.clean_pr(repo, number, reset=args.reset, preview=args.dry_run)
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 1 if report.get('errors') else 0
-        rows = store.read_runs()
-        before = len(rows)
-        repo = number = None
-        if args.target:
-            repo, number = _parse_target(args.target)
+        with store.runs_lock():
+            rows = store.read_runs()
+            before = len(rows)
+            repo = number = None
+            if args.target:
+                repo, number = _parse_target(args.target)
 
-        cutoff = None
-        if args.older_than:
-            cutoff = time.strftime(
-                "%Y-%m-%dT%H:%M:%S",
-                time.localtime(time.time() - float(args.older_than) * 86400))
+            cutoff = None
+            if args.older_than:
+                cutoff = time.strftime(
+                    "%Y-%m-%dT%H:%M:%S",
+                    time.localtime(time.time() - float(args.older_than) * 86400))
 
-        def doomed(r):
-            if args.all:
-                return True
-            if repo is not None:
-                if r.get("repo") != repo or r.get("number") != number:
-                    return False
-                if args.at and (r.get("at") or "") != args.at:
-                    return False
-                return cutoff is None or (r.get("at") or "") < cutoff
-            return cutoff is not None and (r.get("at") or "") < cutoff
+            def doomed(r):
+                if args.all:
+                    return True
+                if repo is not None:
+                    if r.get("repo") != repo or r.get("number") != number:
+                        return False
+                    if args.at and (r.get("at") or "") != args.at:
+                        return False
+                    return cutoff is None or (r.get("at") or "") < cutoff
+                return cutoff is not None and (r.get("at") or "") < cutoff
 
-        keep = [r for r in rows if not doomed(r)]
-        removed = before - len(keep)
-        if removed:
-            store.write_runs(keep)
+            keep = [r for r in rows if not doomed(r)]
+            removed = before - len(keep)
+            if removed:
+                store.write_runs(keep)
 
         # 지문까지 지우면 그 PR 은 "본 적 없는 것" 이 되어 다음 틱에 다시 리뷰한다.
         forgotten = 0
@@ -1753,7 +1761,8 @@ def _gc(cfg, verbose=False):
     nd = janitor.prune_drafts(g.get("draftDays", 14))
     if nd:
         out.append("초안 %d개" % nd)
-    nt = janitor.trim_runs(store.LOG, g.get("runsMaxLines", 2000))
+    with store.runs_lock():
+        nt = janitor.trim_runs(store.LOG, g.get("runsMaxLines", 2000))
     if nt:
         out.append("이력 %d줄" % nt)
     nu = usage.prune(g.get("usageDays", 100))

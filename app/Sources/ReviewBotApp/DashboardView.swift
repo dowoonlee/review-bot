@@ -53,6 +53,7 @@ struct DashboardView: View {
     @State private var expanded: Set<String> = []
     @State private var didSeedExpansion = false
     @State private var clearing = false
+    @State private var clearError: String?
 
     var body: some View {
         // 상태 바는 스플릿 뷰 바깥에 둔다. safeAreaInset 으로 얹으면 사이드바 목록의
@@ -66,6 +67,9 @@ struct DashboardView: View {
                     .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .alert("이력을 비우지 못했습니다", isPresented: Binding(
+            get: { clearError != nil }, set: { if !$0 { clearError = nil } }
+        )) { Button("확인") {} } message: { Text(clearError ?? "") }
         .onChange(of: store.runGroups.count) {
             // 처음 뜰 때만 가장 최근 PR 을 펼쳐 둔다. 그 뒤 접고 펴는 것은 사용자 몫이다.
             guard !didSeedExpansion, let newest = newestGroupID else { return }
@@ -322,7 +326,7 @@ struct DashboardView: View {
         .disabled(!idle)
         .help("실행 기록을 전부 지웁니다. 하나씩 지우려면 목록에서 PR 이나 기록을 오른쪽 클릭하세요.")
         .confirmationDialog("이력을 전부 지울까요?", isPresented: $clearing) {
-            Button("전체 삭제", role: .destructive) { Task { await store.forgetAll() } }
+            Button("전체 삭제", role: .destructive) { Task { clearError = await store.forgetAll() } }
             Button("취소", role: .cancel) {}
         } message: {
             Text("실행 기록 \(store.runs.count)건이 사라집니다. GitHub 에 올라간 리뷰와 처리 지문은 그대로라, 지웠다고 다시 리뷰하지는 않습니다.")
