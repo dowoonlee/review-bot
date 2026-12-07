@@ -269,12 +269,30 @@ class BaselineTests(unittest.TestCase):
             {'id': 'svc::test_ok', 'status': 'passed'}]}])
         text = body({'findings': [], 'runtime': evidence, 'summary': ''}, [], [], None)
         section = text[text.index('### base 에서도 실패하는 테스트'):text.index('### 검증 범위')]
-        self.assertIn("`svc::test_dispatch` (full)", section)
-        self.assertIn("head: `KeyError: 'event_id'`", section)
-        self.assertIn('base: `sqlalchemy.exc.OperationalError: cannot commit` — 실패 원인이 head 와 다름', section)
-        self.assertIn('`svc::test_same`', section)
+        self.assertIn('테스트 2건', section)
+        self.assertIn("- `svc` 2건 (full): `test_dispatch`, `test_same`", section)
+        self.assertIn("예: `KeyError: 'event_id'`", section)
+        self.assertIn("실패 원인이 head 와 다름 — `test_dispatch` head: `KeyError: 'event_id'` / "
+                      "base: `sqlalchemy.exc.OperationalError: cannot commit`", section)
         self.assertEqual(section.count('base:'), 1)
         self.assertNotIn('test_ok', section)
+
+    def test_preexisting_failures_are_grouped_by_file(self):
+        """같은 파일의 실패는 한 줄로 묶는다 — 케이스마다 쓰면 본문이 길어 읽지 않는다."""
+        body = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'review-bot'))['_summary_body']
+        cases = [{'id': 'tests.locale::test_param[%d]' % i, 'status': 'baseline', 'message': 'E   AssertionError: %d' % i}
+                 for i in range(3)]
+        cases += [{'id': 'tests.locale::test_%d' % i, 'status': 'baseline', 'message': 'boom'} for i in range(4)]
+        cases += [{'id': 'tests.file%d::test_x' % i, 'status': 'baseline'} for i in range(6)]
+        evidence = dict(GOOD, tests=[{'name': 'full', 'command': 'pytest', 'status': 'baseline', 'cases': cases}])
+        text = body({'findings': [], 'runtime': evidence, 'summary': ''}, [], [], None)
+        section = text[text.index('### base 에서도 실패하는 테스트'):text.index('### 검증 범위')]
+        self.assertIn('테스트 13건', section)
+        self.assertIn('- `tests.locale` 7건 (full): `test_param` ×3, `test_0`, `test_1` 외 2개', section)
+        self.assertEqual(section.count('예:'), 1)
+        self.assertIn('예: `AssertionError: 0`', section)
+        self.assertIn('- 그 외 2개 파일 2건', section)
+        self.assertEqual(len([l for l in section.splitlines() if l.startswith('- ')]), 6)
 
 
 class RetentionTests(unittest.TestCase):
