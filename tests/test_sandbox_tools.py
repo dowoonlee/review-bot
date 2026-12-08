@@ -48,6 +48,19 @@ def provision(tmp, plan=None):
     return evidence, seen
 
 
+class ArchiveOwnershipTests(unittest.TestCase):
+    def test_every_command_unpacks_archives_without_restoring_their_owner(self):
+        # 19 setups failed in two weeks on `tar -xz` of the helm release (uid 1001).
+        with tempfile.TemporaryDirectory() as tmp:
+            container = runtime.Container(tmp, {})
+            with mock.patch.object(container, 'command', return_value={}) as command:
+                container.shell('tar -xzf helm.tgz', 60)
+                container.shell('pytest', 60, environment={'CI': 'true'})
+        for call in command.call_args_list:
+            args = call.args[0]
+            self.assertEqual(args[args.index('TAR_OPTIONS=--no-same-owner') - 1], '--env')
+
+
 class RepositoryToolTests(unittest.TestCase):
     def test_make_and_the_kubectl_release_ci_pins_are_read_from_the_tree(self):
         with tempfile.TemporaryDirectory() as tmp:

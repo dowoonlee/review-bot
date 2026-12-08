@@ -621,7 +621,10 @@ class Container:
         self.step = 0
         self.owner = resources.owner()
         self.services = []
-        self.environment = {}
+        # Root's tar restores the archive's owner, which a container without CAP_CHOWN
+        # refuses: a release tarball (helm: uid 1001) is unpacked and then reported as
+        # a failed setup. CI runners extract as an ordinary user, who never tries.
+        self.environment = {'TAR_OPTIONS': '--no-same-owner'}
 
     def ownership_labels(self):
         return ['--label', 'review-bot.instance=' + self.owner['instance'],
