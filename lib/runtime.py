@@ -351,8 +351,30 @@ def parse_junit(data):
     return cases
 
 
+def _without_unknown_no_cov(spec, result):
+    """The command without `--no-cov`, when that flag alone kept pytest from starting.
+
+    A planner that reads `addopts = "--cov=..."` adds `--no-cov`, but without pytest-cov
+    (or under a pytest.ini that overrides pyproject) pytest exits 4 on the unknown flag.
+    Nothing collects coverage then, so dropping the flag changes nothing but the start.
+    """
+    if result.get('status') != 'failed' or result.get('exitCode') != 4:
+        return None
+    unknown = re.findall(r'error: unrecognized arguments: (.*)', result.get('output') or '')
+    if not unknown or unknown[-1].split() != ['--no-cov']:
+        return None
+    command = re.sub(r'(?<=\s)--no-cov(?:\s+|$)', '', spec['command']).rstrip()
+    return None if command == spec['command'] else dict(spec, command=command)
+
+
 def _test(container, spec, cfg):
     result = _run_test(container, spec, cfg)
+    repaired = _without_unknown_no_cov(spec, result)
+    if repaired:
+        # Fixed here rather than by a replan: #12394 had no recovery attempt left for it.
+        first = {k: result[k] for k in ('status', 'exitCode') if k in result}
+        spec, result = repaired, _run_test(container, repaired, cfg)
+        result['commandRepair'] = {'removed': ['--no-cov'], 'firstAttempt': first}
     if result['status'] == 'failed' and validation.docker_unavailable(result):
         # Building a docker-py client at initialization is not a need for Docker.
         # Retry once with a client that never contacts the daemon; real use still fails.

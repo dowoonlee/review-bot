@@ -14,7 +14,7 @@ DB_NAME=review_test, DATABASE_URL(postgresql+asyncpg)을 주입합니다. 스키
 databaseSetup은 네트워크 차단·DB 준비 후 실행합니다. 실제 저장소의 마이그레이션 명령으로
 스키마를 준비하세요. 필요한 패키지는 setup에서 설치합니다. create_all로 마이그레이션을
 대체하거나 테스트를 skip하지 마세요. DB가 필요 없으면 services=[]와 databaseSetup=""입니다.
-컨테이너에는 **docker CLI·Docker 소켓·.git 디렉터리가 없습니다.** docker 를 띄우거나
+컨테이너에는 **docker CLI·Docker 소켓이 없습니다.**
 /work 는 head 소스를 커밋 하나로 담은 git 저장소입니다(원격·이력·다른 브랜치 없음).
 `git ls-files`·`git worktree`·`git rev-parse HEAD` 를 부르는 테스트는 그대로 실행하세요.
 원격이나 base 브랜치·과거 커밋이 있어야 하는 테스트와 외부에 접속하는 테스트는 PR 과 무관하게
@@ -69,7 +69,10 @@ ERR_PNPM_IGNORED_BUILDS가 나면 먼저 이 버전 불일치를 확인하세요
 시크릿이나 이 격리 Postgres로 대체할 수 없는 외부 DB가 필요하면 limitations에 적으세요.
 pytest 계획은 pyproject.toml/pytest.ini, 해당 디렉터리와 상위 conftest.py, 파일·함수의
 db/network/external_dependency 마커를 반드시 읽고 정하세요. 파일 하나에도 단위·실 DB
-검사가 섞일 수 있습니다. 관련 단위 검사는 저장소 마커 선택식으로 실행하고, 변경 핵심인
+검사가 섞일 수 있습니다. pytest.ini 가 있으면 pyproject.toml 의 [tool.pytest.ini_options]
+(addopts 포함)는 적용되지 않습니다. `--cov`·`--no-cov` 는 실제로 적용되는 설정이 coverage 를 켜고
+그 서비스의 의존성(pyproject·uv.lock)에 pytest-cov 가 있을 때만 쓰세요. 플러그인이 없으면 pytest 가
+인자 오류(exit 4)로 시작하지 못합니다. 관련 단위 검사는 저장소 마커 선택식으로 실행하고, 변경 핵심인
 DB 검사는 별도 requires=["postgres"] 항목으로 실행합니다. DB 환경 부재를 이유로 optional로
 낮추지 마세요. STATE 같은 lazy proxy의 메서드를 monkeypatch하면 실제 초기화가 일어날 수
 있습니다. 초기화 중 docker-py 클라이언트를 만들기만 해서 Docker 소켓 오류로 실패하면,
