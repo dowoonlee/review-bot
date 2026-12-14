@@ -226,7 +226,7 @@ def repeated_plan_failures(plan, previous=None):
 
 
 _PLAN_FIELDS = ('name', 'command', 'report', 'required', 'requiredCases', 'scopeReason', 'requires',
-                'covers', 'scopeChecks', 'artifactPaths', 'nativeArtifact', 'ciChecks', 'ciReason')
+                'covers', 'scopeChecks', 'artifactPaths', 'nativeArtifact', 'ciChecks', 'ciReason', 'image')
 
 
 def preserve(plan, previous=None):

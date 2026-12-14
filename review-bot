@@ -44,6 +44,7 @@ if __name__ == '__main__' and os.environ.get('REVIEW_BOT_NO_REDIRECT') != '1':
 from lib import agents as agents_mod
 from lib import config as cfg_mod
 from lib import github as gh
+from lib import images
 from lib import janitor
 from lib import drafts as drafts_mod
 from lib import notify
@@ -1764,7 +1765,7 @@ def cmd_tick(args, cfg):
 def _recover_resources(cfg):
     containers = resources.sweep_containers()
     trees = worktree.sweep(cfg.get('repos'), blocked=containers['blocked'])
-    errors = containers['errors'] + trees['errors']
+    errors = containers['errors'] + trees['errors'] + images.sweep()['errors']
     for error in errors:
         _log('리소스 정리 미완료 — ' + error)
     return containers, trees, errors

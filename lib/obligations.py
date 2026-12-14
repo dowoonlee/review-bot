@@ -17,6 +17,7 @@ MIGRATION = 'migration-roundtrip'
 CONFIG = 'config-contract'
 VISUAL = 'visual'
 RUST = 'cargo-test'
+IMAGE = 'image-build'
 
 MIGRATION_PATH = re.compile(r'(^|/)(alembic|migrations)/versions/[^/]+\.py$')
 _REVISION = re.compile(r'^revision(?:\s*:\s*[^=]+)?\s*=\s*(["\'])([0-9a-zA-Z_]+)\1', re.M)
@@ -28,6 +29,7 @@ CONFIG_PATH = re.compile(r'^(k8s|helm|charts|deploy)/|(^|/)(nginx[^/]*\.conf|doc
                          r'|^\.github/workflows/')
 TEST_FILE = re.compile(r'(^|/)(test_[^/]+\.py|[^/]+_test\.py|[^/]+\.(test|spec)\.(js|jsx|ts|tsx|mjs))$')
 MAX_TEST_BYTES = 400_000
+DOCKERFILE_PATH = re.compile(r'(^|/)(Dockerfile[^/]*|[^/]+\.Dockerfile)$')
 RUST_PATH = re.compile(r'(\.rs|(^|/)Cargo\.(toml|lock)|(^|/)rust-toolchain(\.toml)?)$')
 
 
@@ -117,8 +119,21 @@ def config_contract_tests(files, cwd, tracked=None):
     return changed, tests
 
 
-def required_checks(files, cwd):
+def changed_dockerfiles(files):
+    return [item['filename'] for item in files
+            if item.get('status') != 'removed' and DOCKERFILE_PATH.search(item.get('filename') or '')]
+
+
+def required_checks(files, cwd, image_build=False):
+    """`image_build` is the repository's opt-in to bot-run image builds (lib/images.py)."""
     checks = []
+    dockerfiles = changed_dockerfiles(files) if image_build else []
+    if dockerfiles:
+        checks.append({
+            'kind': IMAGE, 'paths': dockerfiles,
+            'needs': '바뀐 Dockerfile 마다 그것을 image.dockerfile(또는 image.bases[].dockerfile)로 빌드하는 '
+                     'required 테스트. image 항목의 command 는 빌드된 이미지 안에서 네트워크 없이 도는 점검이고 '
+                     'covers=["%s"] 를 적으세요.' % IMAGE})
     changed, tests = config_contract_tests(files, cwd)
     if tests:
         checks.append({
@@ -148,6 +163,11 @@ def required_checks(files, cwd):
         checks.append({'kind': VISUAL, 'paths': visual,
                        'needs': 'visualApplicable=true 와 실제 화면을 조작하는 browser 계획.'})
     return checks
+
+
+def unbuilt_image(test):
+    """An image the host could not build or pull (registry access, network, timeout)."""
+    return bool(test.get('image')) and test.get('status') == 'failed' and test.get('failureKind') == 'environment'
 
 
 def covers(test, kind):
@@ -193,6 +213,12 @@ def plan_gaps(plan, checks):
         if not tests:
             gaps.append('%s 를 covers 로 선언한 required 테스트가 없습니다' % label)
             continue
+        if check['kind'] == IMAGE:
+            built = {b.get('dockerfile') for t in tests if isinstance(t.get('image'), dict)
+                     for b in [t['image']] + [x for x in t['image'].get('bases') or [] if isinstance(x, dict)]}
+            missing = [f for f in check['paths'] if f not in built]
+            if missing:
+                gaps.append('%s: 이 Dockerfile 을 빌드하는 image 항목이 없습니다: %s' % (label, ', '.join(missing)))
         if check['kind'] == CONFIG:
             paths = set().union(*(command_paths(t.get('command') or '') for t in tests))
             missing = [f for f in check.get('tests', []) if not _runs(f, paths)]
@@ -237,6 +263,8 @@ def approval_gaps(evidence, satisfied):
         if check['kind'] == VISUAL:
             continue
         covering = [t for t in tests if covers(t, check['kind'])]
+        if check['kind'] == IMAGE and covering and all(unbuilt_image(t) for t in covering if not satisfied(t)):
+            continue  # The host could not build it; reported as unverified, not as a failure.
         if not any(satisfied(t) for t in covering):
             state = ', '.join('%s: %s' % (t.get('name'), t.get('status')) for t in covering) or '검증 항목 없음'
             gaps.append('%s (%s) — %s' % (check['kind'], ', '.join(check['paths']), state))

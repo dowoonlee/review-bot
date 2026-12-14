@@ -1001,6 +1001,38 @@ API 를 호출하면 표식이 붙은 `DockerException` 으로 실패하고 `env
 분류됩니다. 이런 실패는 이전 실패로 재사용하지 않고 승인도 막습니다. 첫 실행에서
 통과하거나 skip 된 케이스는 재실행에서 Docker 때문에 실패해도 첫 결과를 유지합니다.
 
+### Dockerfile 이 바뀐 PR 의 이미지 빌드 (저장소별 선택)
+
+테스트 컨테이너에 Docker 가 없으므로, Dockerfile 이 산출물인 PR 은 테스트가 전부
+통과해도 "이미지가 실제로 빌드되는지" 를 확인하지 못합니다. 저장소별로 켜면 봇이
+그 이미지를 직접 빌드합니다.
+
+```json
+"repos": { "owner/repo": { "runtime": { "imageBuild": { "enabled": true } } } }
+```
+
+- diff 에 Dockerfile 이 추가·변경되면 `image-build` 필수 검증이 생깁니다. 계획은 명령이
+  아니라 선언(`image.dockerfile`, `context`, `buildArgs`, 저장소 안의 바탕 Dockerfile `bases`)만
+  적습니다. 봇이 head 의 `git archive` 를 표준 입력으로 넘겨 `docker buildx build` 를 실행하고,
+  빌드된 이미지를 `--network none` · `--cap-drop=ALL` · uid 1000 컨테이너로 띄워 계획의 점검
+  명령을 실행합니다. 만든 이미지는 끝나면 지우고, 중단돼 남은 것은 다음 틱이 회수합니다.
+- 계획이 쓴 문자열은 경로와 build-arg 값으로만 쓰이고 호스트 셸을 거치지 않습니다. 호스트의
+  레지스트리 로그인은 넘기지 않으므로 사설 레지스트리의 바탕 이미지는 받지 못합니다.
+- `caBundle` 이 있으면 Dockerfile 을 고치지 않고, `FROM` 이 받는 이미지를 CA 를 더한 이미지로
+  바꿔 끼웁니다(`--build-context`). 그래서 결과 이미지에 `/etc/review-bot-ca.pem` 과
+  `SSL_CERT_FILE` 등의 환경변수가 남습니다.
+- 빌드나 점검이 실패하면 승인을 막습니다. base 에도 있던 Dockerfile 이면 base 에서도 빌드해
+  같은 실패인지 비교합니다. 봇이 빌드하지 못한 경우(바탕 이미지 접근·네트워크·시간 초과)는
+  실패가 아니라 "이미지 빌드 미확인" 으로 보고하고 승인을 막지 않습니다.
+- `platform` 을 비우면 호스트 아키텍처로 빌드하고 그 아키텍처를 근거에 적습니다
+  (Apple Silicon 이면 arm64). `"linux/amd64"` 로 두면 에뮬레이션이라 몇 배 느립니다.
+  `timeoutSec`(기본 1200)는 빌드 한 번의 제한, `maxImages`(기본 4)는 PR 당 이미지 수입니다.
+
+기본이 꺼져 있는 이유: Dockerfile 의 `RUN` 은 격리 컨테이너가 아니라 호스트 데몬의
+BuildKit 에서, 네트워크가 열린 채, 컨테이너별 메모리 제한 없이 실행됩니다. 호스트 파일과
+인증정보에는 닿지 않지만 자원은 다른 리뷰와 나눠 씁니다. 레지스트리 push 와 CI 러너 동작은
+여전히 확인하지 못합니다.
+
 head에서 실패한 명령은 **PR이 갈라진 base(merge-base)에서 같은 절차로 한 번 더**
 실행합니다(`review.runtime.baseline`, 기본 `true`). pytest/vitest의 JUnit 보고서에서
 개별 테스트 식별자를 비교해 **같은 테스트가 base 에서도 실패하면** `baseline`으로

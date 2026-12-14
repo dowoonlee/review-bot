@@ -93,6 +93,12 @@ DEFAULTS = {
             # 실패하면 baseline 으로 표시한다 — 컨테이너에 없는 docker·.git 을 쓰는
             # 테스트나 원래 깨진 테스트를 이 PR 탓으로 돌리지 않기 위해서다.
             "baseline": True,
+            # Dockerfile 이 바뀐 PR 의 이미지를 봇이 호스트 Docker 로 직접 빌드하고, 그 이미지를
+            # 네트워크 없는 컨테이너에서 점검한다(lib/images.py). Dockerfile 의 RUN 이 격리
+            # 컨테이너 밖(호스트 데몬, 네트워크 열림, 메모리 제한 없음)에서 돌기 때문에 기본은
+            # 끄고 repos[repo].runtime.imageBuild.enabled 로 저장소별로 켠다. platform 을
+            # 비우면 호스트 아키텍처로 빌드한다(예: "linux/amd64" 는 에뮬레이션이라 느리다).
+            "imageBuild": {"enabled": False, "timeoutSec": 1200, "maxImages": 4, "platform": ""},
         },
         # 리뷰어가 낸 지적을 코드 근거로 반증해 보는 단계. 워크트리가 아직
         # 살아 있는 동안 돈다 — 판정 단계는 코드를 못 보므로 거기서는 불가능하다.
