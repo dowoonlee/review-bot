@@ -17,7 +17,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 
-from lib import github, images, reviewer, worktree, validation, resources, obligations
+from lib import github, images, reviewer, worktree, validation, resources, obligations, extensions
 
 DEFAULT_IMAGE = 'mcr.microsoft.com/playwright:v1.58.2-noble'
 BROWSER_VERSION = '1.58.2'
@@ -797,6 +797,8 @@ def _plan(meta, files, cwd, cfg, requirements=None):
     plan = reviewer._run(prompt, cwd, cfg.get('model', 'sonnet'),
                          cfg.get('maxTurns', 40), cfg.get('planTimeoutSec', 600),
                          'runtime-plan', key='tests')
+    if isinstance(plan, dict):
+        extensions.add_checks(plan, files, cwd)
     try:
         _check_plan(plan, files, cwd, cfg)
     except ExecutionError as exc:
@@ -1249,6 +1251,7 @@ def _provision(container, sha, cwd, cfg, plan, browser):
         # The driver matches the image so it finds the browsers the image ships.
         container.shell('cd /opt/review-browser && npm install --no-audit --no-fund playwright@' +
                         evidence['image']['playwright'], setup_timeout, stage='봇 브라우저 드라이버 설치' + BOT_STAGE)
+    extensions.provision(container, plan, setup_timeout)
     if plan['setup'].strip():
         evidence['setup'] = container.shell(plan['setup'], setup_timeout, stage='계획 setup')
     attempts, delay = _retrying(cfg)
@@ -1417,7 +1420,9 @@ def _baseline(meta, plan, evidence, cwd, cfg, env, status):
     """Compare test identities and exact failures on the merge-base; retain unknown failures."""
     failed = [t for t in evidence['tests'] if t['status'] == 'failed' and not t.get('baselineAttempted')
               and not t.get('image')]
-    if not failed or not cfg.get('baseline', True):
+    comparisons = [t for t in evidence['tests'] if t.get('status') == 'passed' and not t.get('baselineAttempted')
+                   and extensions.BROWSER in t.get('covers', []) and t.get('command', '').endswith(' mouse')]
+    if (not failed and not comparisons) or not cfg.get('baseline', True):
         return
     record = {'status': 'incomplete', 'sha': None, 'tests': []}
     evidence['baseline'] = record
@@ -1428,10 +1433,10 @@ def _baseline(meta, plan, evidence, cwd, cfg, env, status):
         directory.mkdir(exist_ok=True)
         container = Container(directory, cfg)
         _LIVE_CONTAINERS.add(container.name)
-        status('기준선 준비 — base %s 에서 실패한 명령 %d개 재실행' % (record['sha'][:10], len(failed)))
+        status('기준선 준비 — base %s 에서 검증 명령 %d개 재실행' % (record['sha'][:10], len(failed) + len(comparisons)))
         record.update(_provision(container, record['sha'], cwd, cfg, plan, browser=False))
         added = _added_files(cwd, record['sha'], evidence.get('changedFiles'), env)
-        for test in failed:
+        for test in failed + comparisons:
             test['baselineAttempted'] = True
             status('기준선 테스트: ' + test['name'])
             command, dropped = base_command(test['command'], added)
@@ -1442,7 +1447,10 @@ def _baseline(meta, plan, evidence, cwd, cfg, env, status):
                 test['baseline']['failureKind'] = result['failureKind']
             if dropped:
                 test['baseline']['droppedPaths'] = dropped
-            compare_cases(test, result)
+            if test in comparisons:
+                test['baseline'].update(status=result['status'], output=result.get('output', '')[-3000:])
+            else:
+                compare_cases(test, result)
         record['status'] = 'complete'
     except (ExecutionError, OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
         record['status'] = 'error'
@@ -1661,7 +1669,9 @@ def _collect_once(meta, files, cwd, cfg, progress=None, env=None, previous=None,
         if fixed_plan is not None:
             # A follow-up reruns an accepted plan with one command adjusted; asking the
             # planner again would let everything else drift.
-            plan, evidence['requirements'] = validation.preserve(fixed_plan, previous)
+            plan = copy.deepcopy(fixed_plan)
+            extensions.add_checks(plan, files, cwd)
+            plan, evidence['requirements'] = validation.preserve(plan, previous)
         else:
             status('실행 검증 계획')
             plan, evidence['requirements'], evidence['cost_usd'] = _checked_plan(

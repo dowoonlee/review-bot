@@ -27,7 +27,8 @@ def docker_unavailable_case(case):
 MISSING_TOOL = re.compile(
     r"FileNotFoundError: \[Errno 2\] No such file or directory: '([\w.+-]+)'"
     r"|ModuleNotFoundError: No module named '([\w.]+)'"
-    r"|\b([\w.+-]+): command not found")
+    r"|\b([\w.+-]+): command not found"
+    r"|\bspawnSync ([\w.+-]+) ENOENT")
 
 
 def missing_tool(case):
@@ -117,6 +118,8 @@ def failure_kind(result, browser=False):
     if result.get('reportError'):
         return 'plan'
     output = result.get('output') or ''
+    if 'harness:' in output and 'extension-browser' in result.get('covers', []):
+        return 'infrastructure'
     if browser:
         if re.search(r"browserType\.launch|" + BROWSER_MISSING, output):
             return 'infrastructure'

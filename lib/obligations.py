@@ -12,6 +12,7 @@ import re
 import shlex
 import subprocess
 from pathlib import Path
+from lib import extensions
 
 MIGRATION = 'migration-roundtrip'
 CONFIG = 'config-contract'
@@ -126,7 +127,7 @@ def changed_dockerfiles(files):
 
 def required_checks(files, cwd, image_build=False):
     """`image_build` is the repository's opt-in to bot-run image builds (lib/images.py)."""
-    checks = []
+    checks = extensions.checks(files, cwd)
     dockerfiles = changed_dockerfiles(files) if image_build else []
     if dockerfiles:
         checks.append({
@@ -213,6 +214,12 @@ def plan_gaps(plan, checks):
         if not tests:
             gaps.append('%s 를 covers 로 선언한 required 테스트가 없습니다' % label)
             continue
+        if check['kind'] in (extensions.PACKAGE, extensions.BROWSER):
+            expected = extensions.spec(check)
+            if not any(t.get('id') == expected['id'] and t.get('command') == expected['command'] for t in tests):
+                gaps.append('%s: 봇의 확장 검사 명령이 없습니다' % label)
+        if check['kind'] == extensions.SCENARIO and not any(extensions.scenario_matches(t, check) for t in tests):
+            gaps.append('%s: 실제 확장 runner의 scenario 모듈이 필요합니다' % label)
         if check['kind'] == IMAGE:
             built = {b.get('dockerfile') for t in tests if isinstance(t.get('image'), dict)
                      for b in [t['image']] + [x for x in t['image'].get('bases') or [] if isinstance(x, dict)]}
@@ -265,6 +272,11 @@ def approval_gaps(evidence, satisfied):
         covering = [t for t in tests if covers(t, check['kind'])]
         if check['kind'] == IMAGE and covering and all(unbuilt_image(t) for t in covering if not satisfied(t)):
             continue  # The host could not build it; reported as unverified, not as a failure.
+        if check['kind'] in (extensions.PACKAGE, extensions.BROWSER):
+            expected = extensions.spec(check)
+            covering = [t for t in covering if t.get('id') == expected['id'] and t.get('command') == expected['command'] and t.get('required', True) and t.get('source') != 'ci']
+        if check['kind'] == extensions.SCENARIO:
+            covering = [t for t in covering if extensions.scenario_matches(t, check) and t.get('source') != 'ci']
         if not any(satisfied(t) for t in covering):
             state = ', '.join('%s: %s' % (t.get('name'), t.get('status')) for t in covering) or '검증 항목 없음'
             gaps.append('%s (%s) — %s' % (check['kind'], ', '.join(check['paths']), state))

@@ -45,6 +45,14 @@ baseline 이 되면 통과 근거가 없어 승인이 막힙니다. JUnit 을 �
 플랫폼에 의존하는 핵심 동작은 해당 파일로 그 동작을 실제 수행하는 같은 head의 대상 OS CI가 있는지 워크플로까지 확인하세요.
 해당 CI가 있으면 별도 required 검사에 nativeArtifact로 배포 파일의 정확한 경로, ciChecks와 ciReason으로 대상 OS와 동작의 근거를 지정하세요.
 실행할 수 없으면 limitations에 대상 OS, 산출물, 미확인 동작을 한 문장으로 적으세요.
+확장 프로그램 변경의 requiredChecks에 extension-package/extension-browser가 있으면 봇이 고정된 검증 명령을 자동 추가합니다.
+패키지 검사에 필요한 zip/unzip도 격리 환경에 설치됩니다. 기존 단위 테스트와 변경 동작의 직접 검증은 계속 계획하세요.
+실제 브라우저 검사는 배포 ZIP 또는 소스 확장을 로드한 Chromium에서 시작합니다. 일반 웹 화면 검증과 별개입니다.
+extension-scenario가 requiredChecks에 있으면 setup에서 /work 아래 .mjs 모듈을 작성하고 required 테스트에
+`xvfb-run -a node /opt/review-extension/browser.mjs <requiredChecks.inputs 중 하나> scenario /work/검증모듈.mjs`를 지정하세요.
+모듈은 `export default async function ...`이며 cdp, evaluate(expression), sessionId, extensionId, manifest, assert, wait(fn,label)를 제공받습니다.
+evaluate는 실제 설치된 확장 페이지의 JavaScript 컨텍스트에서 실행합니다. CDP send(method,params,sessionId)로 실제 사용자 입력을 보내고
+변경 기능의 기대 결과를 단언하세요. 필요한 모의 서버는 setup/test에서 루프백에만 여세요. 단순 로딩 확인을 기능 검증으로 대신하지 마세요.
 작업 디렉터리는 /work이고 모든 shell은 bash -e -o pipefail입니다.
 Node/npm, Python, pip, uv, Chromium과 /opt/review-browser/node_modules/playwright가 제공됩니다.
 Python/pip는 /opt/review-python의 독립 환경이고 uv도 PATH에 있습니다.

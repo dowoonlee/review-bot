@@ -1,6 +1,6 @@
 """Merge decisions: priority describes impact; disposition describes required action."""
 
-from lib import validation
+from lib import validation, extensions
 
 DISPOSITIONS = ('required', 'optional', 'uncertain')
 
@@ -102,6 +102,16 @@ def artifact_checks(payload):
     native_runs = {t['nativeArtifact'] for t in tests.values() if t.get('nativeArtifact')
                    and t.get('source') == 'ci' and t.get('status') == 'passed' and ci_replaces(meta, t)}
     verified = {}
+    # Fixed bot-owned package commands compare all file bytes, independently of the judge.
+    for check in evidence.get('requiredChecks', []):
+        if check.get('kind') != extensions.PACKAGE:
+            continue
+        expected = extensions.spec(check)
+        test = tests.get(expected['id']) or {}
+        if (test.get('command') == expected['command'] and test.get('required', True)
+                and test.get('source') != 'ci' and validation.satisfied(test)):
+            for path in expected.get('artifactPaths', []):
+                verified[path] = test['name']
     for path, test_id in (payload.get('artifactEvidence') or {}).items():
         test = tests.get(test_id) if isinstance(test_id, str) else None
         if not path.lower().endswith('.zip') and path not in native_runs:
