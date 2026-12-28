@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 긴급도 배지. 점수는 봇이 정한다 — Jev 분류가 있으면 그 점수, 없으면 Priority 필드.
+/// 긴급도 배지. 점수는 봇이 GitHub Priority 필드로 정한다.
 struct UrgencyBadge: View {
     let issue: AssignedIssue
     var body: some View {
@@ -20,11 +20,8 @@ struct UrgencyBadge: View {
         return .secondary
     }
     private var sourceHint: String {
-        switch issue.rank?.source {
-        case "jev": "Jev 가 이슈 내용으로 매긴 긴급도 (\(String(format: "%.1f", issue.score)) / 2)"
-        case "priority": "GitHub Priority 필드 (\(issue.priorityLabel)) 기준"
-        default: "Priority 필드가 없어 보통으로 둡니다"
-        }
+        issue.rank?.source == "priority" ? "GitHub Priority 필드 (\(issue.priorityLabel)) 기준"
+            : "Priority 필드가 없어 보통으로 둡니다"
     }
 }
 
@@ -55,6 +52,8 @@ struct IssuesPaneView: View {
     @State private var search = ""
     @State private var repo = ""
     @AppStorage("issues.urgencyFilter") private var urgencyFilter: UrgencyFilter = .all
+    /// 접어 둔 묶음의 id 들. 줄바꿈으로 이어 저장한다.
+    @AppStorage("issues.collapsedStatuses") private var collapsedRaw = ""
 
     private var hasFilters: Bool { !search.isEmpty || !repo.isEmpty || urgencyFilter != .all }
     private var all: [AssignedIssue] { store.assignedIssues }
@@ -65,22 +64,22 @@ struct IssuesPaneView: View {
         }
     }
     private var repos: [String] { Array(Set(all.map(\.repo))).sorted() }
-    private var jevEnabled: Bool { store.status?.selectionSettings?.enabled ?? false }
-    private var jevCounts: (ready: Int, total: Int) {
-        let classified = all.filter { $0.jev != nil }
-        return (classified.filter { $0.jev?.usable == true }.count, classified.count)
+    private var groups: [IssueGroup] { AssignedIssue.byStatus(shown) }
+    private var collapsed: Set<String> { Set(collapsedRaw.split(separator: "\n").map(String.init)) }
+    private func isCollapsed(_ group: IssueGroup) -> Bool { collapsed.contains(group.id) }
+    private func toggle(_ group: IssueGroup) {
+        collapsedRaw = collapsed.symmetricDifference([group.id]).sorted().joined(separator: "\n")
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("담당 이슈").f(.title2, .semibold)
-            Text("나에게 할당된 열린 이슈입니다. 긴급한 것부터 보여 줍니다 — Jev 가 이슈 내용으로 매긴 긴급도를 먼저 쓰고, 분류가 없으면 GitHub Priority 필드로 줄을 세웁니다.")
+            Text("나에게 할당된 열린 이슈를 프로젝트 보드의 Status 별로 묶어 보여 줍니다. 묶음 안에서는 GitHub Priority 필드가 높은 것부터입니다.")
                 .f(.caption).foregroundStyle(.secondary)
             RequestsSyncStatus()
             ForEach(store.status?.issueErrors ?? [], id: \.self) { error in
                 Text(error).f(.caption).foregroundStyle(.orange).textSelection(.enabled)
             }
-            jevLine
             HStack {
                 TextField("제목, 저장소, 번호, 라벨 검색", text: $search)
                     .textFieldStyle(.roundedBorder)
@@ -110,17 +109,22 @@ struct IssuesPaneView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(shown) { issue in
-                            Button { open(issue) } label: { row(issue) }
-                                .buttonStyle(.plain)
-                                .contextMenu {
-                                    Button("GitHub에서 열기") { open(issue) }
-                                    Button("링크 복사") {
-                                        NSPasteboard.general.clearContents()
-                                        NSPasteboard.general.setString(issue.url, forType: .string)
-                                    }
+                        ForEach(groups) { group in
+                            header(group)
+                            if !isCollapsed(group) {
+                                ForEach(group.issues) { issue in
+                                    Button { open(issue) } label: { row(issue) }
+                                        .buttonStyle(.plain)
+                                        .contextMenu {
+                                            Button("GitHub에서 열기") { open(issue) }
+                                            Button("링크 복사") {
+                                                NSPasteboard.general.clearContents()
+                                                NSPasteboard.general.setString(issue.url, forType: .string)
+                                            }
+                                        }
+                                    Divider()
                                 }
-                            Divider()
+                            }
                         }
                     }
                 }
@@ -133,18 +137,23 @@ struct IssuesPaneView: View {
         }
     }
 
-    @ViewBuilder
-    private var jevLine: some View {
-        if jevEnabled {
-            let counts = jevCounts
-            Text(counts.total == 0
-                 ? "Jev 분류는 감시 저장소의 이슈만 대상입니다. 다음 틱부터 차례로 분류합니다."
-                 : "Jev 분류 \(counts.ready)/\(counts.total) 완료 · 나머지는 Priority 필드로 정렬합니다. 틱마다 최대 10건씩 갱신합니다.")
-                .f(.caption).foregroundStyle(.secondary)
-        } else {
-            Text("설정에서 Jev 를 등록하면 이슈 내용으로 긴급도를 매깁니다. 지금은 GitHub Priority 필드로 정렬합니다.")
-                .f(.caption).foregroundStyle(.secondary)
+    /// Status 묶음의 머리줄. 누르면 접고 편다.
+    private func header(_ group: IssueGroup) -> some View {
+        Button { toggle(group) } label: {
+            HStack(spacing: 8) {
+                Image(systemName: isCollapsed(group) ? "chevron.right" : "chevron.down")
+                    .f(.caption, .semibold).foregroundStyle(.secondary).frame(width: 12)
+                Text(group.title).f(.headline)
+                Text("\(group.issues.count)").f(.caption, .semibold, digits: true).foregroundStyle(.secondary)
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background(.quaternary.opacity(0.5), in: Capsule())
+                Spacer()
+            }
+            .padding(.top, 14).padding(.bottom, 8)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(group.title) \(group.issues.count)건, \(isCollapsed(group) ? "접힘" : "펼침")")
     }
 
     private func open(_ issue: AssignedIssue) {
@@ -165,19 +174,8 @@ struct IssuesPaneView: View {
                 Text(issue.repo)
                 Text("· \(issue.author) 작성")
                 if let type = issue.type { Text("· \(type)") }
-                if issue.watched != true { Text("· 감시 저장소 아님").foregroundStyle(.tertiary) }
             }
             .f(.caption).foregroundStyle(.secondary)
-            if let jev = issue.jev {
-                HStack(spacing: 6) {
-                    Text(jev.stateLabel.map { "Jev: \($0)" } ?? jev.statusLabel)
-                        .f(.caption).foregroundStyle(jev.usable ? Color.accentColor : .secondary)
-                    if jev.incomplete == true { Text("· 일부만 분석").f(.caption2).foregroundStyle(.orange) }
-                    if let error = jev.error, jev.status == "error" {
-                        Text(error).f(.caption2).foregroundStyle(.orange)
-                    }
-                }
-            }
             HStack(spacing: 12) {
                 Text("Priority \(issue.priorityLabel)")
                     .foregroundStyle(issue.priority == nil ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.secondary))

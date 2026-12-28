@@ -37,7 +37,7 @@ def identity(meta, cfg, account):
     runtime_key = digest({'config': runtime_cfg,
                           'scope': {k: review_cfg.get(k) for k in ('includeExts', 'excludeGlobs')}},
                          ('lib/runtime.py', 'lib/validation.py', 'lib/obligations.py', 'lib/images.py', 'lib/extensions.py',
-                          'lib/extension_runner/package.py', 'lib/extension_runner/browser.mjs', 'lib/reviewer.py', 'review-bot',
+                          'lib/extension_runner/package.py', 'lib/extension_runner/browser.mjs', 'lib/dependencies.py', 'lib/vulnscan.py', 'lib/reviewer.py', 'review-bot',
                           'prompts/runtime.md'))
     post_cfg = {k: v for k, v in cfg.get('post', {}).items()
                 if k not in ('dryRun', 'autoPost', 'polish', 'note', 'summaryComment')}
@@ -79,6 +79,30 @@ def obligations(repo, number, expected):
     if any(original.get(k) != expected.get(k) for k in ('head', 'base', 'account')):
         return None
     return validation.carry((value.get('payload') or {}).get('runtime'))
+
+
+def review_context(checkpoint, expected):
+    """Historical notes are context, even when revision or bot changes prevent reuse."""
+    identity = (checkpoint or {}).get('identity') or {}
+    if not identity or identity.get('account') != expected.get('account'):
+        return None
+    payload = checkpoint.get('payload') or {}
+    tests = (payload.get('runtime') or {}).get('tests') or []
+    unresolved = [t for t in tests if not validation.satisfied(t)]
+    return {
+        'sameRevision': all(identity.get(k) == expected.get(k) for k in ('head', 'base')),
+        'head': identity.get('head'),
+        'base': identity.get('base'),
+        'summary': (payload.get('summary') or '')[:2600],
+        'unresolvedChecks': [{
+            'name': t.get('name'), 'status': t.get('status'),
+            'detail': (t.get('diagnosis') or t.get('output') or '')[:1000],
+        } for t in unresolved[:6]],
+        'generatedProbes': [
+            line.strip()[:240] for t in tests for line in (t.get('command') or '').splitlines()
+            if 'test_zz_review_' in line and '<<' in line
+        ][:6],
+    }
 
 
 def save(repo, number, value):

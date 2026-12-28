@@ -21,6 +21,14 @@ class GhError(Exception):
     pass
 
 
+class PendingReviewError(GhError):
+    """내 계정의 제출하지 않은(PENDING) 리뷰가 남아 있어 새 리뷰를 등록할 수 없다.
+
+    좌표 오류나 자기 PR 승인과 달리 이벤트를 낮춰도 풀리지 않는다. 호출자는 요약
+    코멘트로 내려가지 말고 멈춰서 사람에게 알려야 한다.
+    """
+
+
 def _token(account):
     if account in _TOKENS:
         return _TOKENS[account]
@@ -99,25 +107,37 @@ def active_account():
     return acct
 
 
+# 담당자 검색에서 본인 PR 을 빼는 조건. 내 PR 에 나를 담당자로 거는 일이 흔한데, 그것은
+# 리뷰할 대상이 아니라 "보낸 요청" 쪽에서 이미 보여 주는 PR 이다.
+_INCOMING_SEARCHES = (
+    ["--review-requested=@me"],
+    ["--assignee=@me", "--", "-author:@me"],
+)
+
+
 def review_requests(limit=30, account=None, attempts=3):
-    """나에게 리뷰 요청이 온 열린 PR 목록.
+    """내가 봐야 하는 열린 PR 목록 — 리뷰 요청이 왔거나, 남의 PR 에 담당자로 지정된 것.
+
+    리뷰어 대신 담당자(assignee)로만 걸어 두는 저장소가 있어 둘을 합친다. 양쪽에 다
+    걸린 PR 은 한 번만 낸다. 담당자로만 걸린 PR 은 요청 시각이 없으므로 재요청을
+    가릴 수 없고, 커밋이 바뀔 때만 다시 리뷰한다.
 
     맥이 잠에서 깨는 순간 틱이 뜨면 Wi-Fi 가 아직 붙지 않아 이 조회만 죽는다. 읽기라
     다시 물어도 안전하므로, 한 번에 오래 매달리는 대신 짧게 여러 번 시도한다.
     """
-    data = None
-    for i in range(attempts):
-        try:
-            data = _gh_json([
-                "search", "prs", "--review-requested=@me", "--state=open",
-                "--limit", str(limit),
-                "--json", "repository,number,title,url,author,updatedAt,isDraft",
-            ], timeout=45, account=account)
-            break
-        except GhError:
-            if i + 1 >= attempts:
-                raise
-            time.sleep(5 * (i + 1))
+    data = []
+    for flags in _INCOMING_SEARCHES:
+        for i in range(attempts):
+            try:
+                data += _gh_json([
+                    "search", "prs", "--state=open", "--limit", str(limit),
+                    "--json", "repository,number,title,url,author,updatedAt,isDraft",
+                ] + flags, timeout=45, account=account) or []
+                break
+            except GhError:
+                if i + 1 >= attempts:
+                    raise
+                time.sleep(5 * (i + 1))
     out = []
     for r in data or []:
         out.append({
@@ -129,7 +149,11 @@ def review_requests(limit=30, account=None, attempts=3):
             "updatedAt": r.get("updatedAt") or "",
             "isDraft": bool(r.get("isDraft")),
         })
-    return [r for r in out if r["repo"] and r["number"]]
+    seen = {}
+    for r in out:
+        if r["repo"] and r["number"]:
+            seen.setdefault((r["repo"], r["number"]), r)
+    return list(seen.values())
 
 
 _SENT_REQUESTS_QUERY = """
@@ -440,7 +464,41 @@ def post_review(repo, number, commit_sha, body, comments, event="COMMENT",
         # 섞이면 422 로 전체가 거절되므로, 나갈 때 허용된 키만 남긴다.
         allowed = ("path", "line", "side", "start_line", "start_side", "body")
         payload["comments"] = [{k: c[k] for k in allowed if k in c} for c in comments]
-    return _post("repos/%s/pulls/%s/reviews" % (repo, number), payload, account)
+    try:
+        return _post("repos/%s/pulls/%s/reviews" % (repo, number), payload, account)
+    except GhError as e:
+        # GitHub 은 한 사람에게 PENDING 리뷰를 하나만 허용한다. 다른 도구가 남긴 것이
+        # 있으면 무엇을 보내도 422 인데, gh 의 오류 문구만으로는 좌표 오류와 구분되지
+        # 않는다. 그래서 실패한 뒤에 직접 확인한다. 확인조차 안 되면 원래 오류를 올린다.
+        try:
+            pending = pending_review(repo, number, account=account)
+        except GhError:
+            pending = None
+        if not pending:
+            raise
+        raise PendingReviewError(
+            "이 PR 에 내 계정의 제출하지 않은(PENDING) 리뷰가 남아 있어 새 리뷰를 등록할 수 "
+            "없습니다. GitHub 에서 그 리뷰를 제출하거나 지운 뒤 다시 게시하세요: %s"
+            % (pending.get("html_url") or "리뷰 #%s" % pending.get("id"))) from e
+
+
+def pending_review(repo, number, account=None):
+    """이 PR 에 남아 있는 내 PENDING 리뷰 하나. 없으면 None.
+
+    PENDING 리뷰는 작성자 본인에게만 보이므로, 응답에 있으면 이 토큰 주인의 것이다.
+    """
+    out = _gh(["api", "--paginate", "repos/%s/pulls/%s/reviews?per_page=100" % (repo, number),
+               "--jq", '.[] | select(.state == "PENDING") | {id, html_url, body}'],
+              account=account)
+    for line in (out or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            return json.loads(line)
+        except ValueError as e:
+            raise GhError("gh 응답이 JSON 이 아닙니다: %s" % e)
+    return None
 
 
 def post_issue_comment(repo, number, body, account=None):
@@ -791,6 +849,15 @@ _ISSUE_FIELDS = '''
       } }
 '''
 
+# 프로젝트 보드의 Status. 열 순서는 필드 옵션 순서로 함께 받는다 — 이름을 하드코딩하지 않는다.
+_ISSUE_STATUS = '''
+      projectItems(first: 5) { nodes {
+        fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue {
+          name field { ... on ProjectV2SingleSelectField { options { name } } }
+        } }
+      } }
+'''
+
 _ASSIGNED_ISSUES_QUERY = '''
 query($searchQuery: String!, $cursor: String) {
   search(query: $searchQuery, type: ISSUE, first: 50, after: $cursor) {
@@ -804,7 +871,7 @@ query($searchQuery: String!, $cursor: String) {
       milestone { title dueOn }
       comments { totalCount }
       issueType { name }
-''' + _ISSUE_FIELDS + '''
+''' + _ISSUE_FIELDS + '''%s
     } }
   }
 }
@@ -830,8 +897,23 @@ def issue_fields(node):
     return out
 
 
+def issue_status(node):
+    """프로젝트 보드의 Status 이름과 보드에서의 열 순서. 보드에 없거나 Status 가 비면 (None, None).
+
+    여러 프로젝트에 올라 있으면 Status 가 있는 첫 프로젝트 것을 쓴다.
+    """
+    for item in ((node or {}).get('projectItems') or {}).get('nodes') or []:
+        value = (item or {}).get('fieldValueByName') or {}
+        name = value.get('name')
+        if name:
+            names = [o.get('name') for o in (value.get('field') or {}).get('options') or []]
+            return name, names.index(name) if name in names else None
+    return None, None
+
+
 def _issue_row(node, account):
     fields = issue_fields(node)
+    status, order = issue_status(node)
     milestone = node.get('milestone') or {}
     return {
         'repo': node['repository']['nameWithOwner'], 'number': node['number'],
@@ -845,22 +927,37 @@ def _issue_row(node, account):
         'type': (node.get('issueType') or {}).get('name'),
         'priority': fields.get('Priority'),
         'targetDate': fields.get('Target date'),
+        'status': status, 'statusOrder': order,
     }
 
 
 def assigned_issues(account=None):
-    """나에게 할당된 열린 이슈. PR 은 뺀다 (is:issue). 우선순위는 org 이슈 필드에서 읽는다.
+    """나에게 할당된 열린 이슈. PR 은 뺀다 (is:issue). 우선순위는 org 이슈 필드에서, Status 는
+    프로젝트 보드에서 읽는다.
 
     페이지는 상한(ASSIGNED_ISSUES_CAP)까지 읽고, 넘치면 조용히 자르지 않고 경고한다.
+    토큰에 프로젝트 읽기 권한이 없으면 Status 없이 목록만 읽고 그 사실을 경고한다.
     """
-    cursor, out, warnings = None, [], []
+    cursor, out, warnings, with_status = None, [], [], True
     while True:
-        args = ['api', 'graphql', '-f', 'query=' + _ASSIGNED_ISSUES_QUERY,
+        args = ['api', 'graphql', '-f', 'query=' + _ASSIGNED_ISSUES_QUERY % (_ISSUE_STATUS if with_status else ''),
                 '-f', 'searchQuery=is:issue is:open assignee:@me sort:updated-desc']
         if cursor:
             args += ['-f', 'cursor=' + cursor]
-        payload = _gh_json(args, timeout=60, account=account)
-        if payload.get('errors'):
+        try:
+            payload = _gh_json(args, timeout=60, account=account)
+            failed = bool(payload.get('errors'))
+        except GhError:
+            if not with_status:
+                raise
+            failed = True
+        if failed and with_status:
+            # Status 때문에 목록 전체를 잃지 않는다 — 처음부터 Status 없이 다시 읽는다.
+            cursor, out, with_status = None, [], False
+            warnings.append('프로젝트 Status 를 읽지 못해 상태 구분 없이 표시합니다 '
+                            '(gh 토큰의 read:project 권한을 확인하세요)')
+            continue
+        if failed:
             raise GhError('담당 이슈 GraphQL 조회 실패')
         search = (payload.get('data') or {}).get('search')
         if search is None:
@@ -881,67 +978,6 @@ def assigned_issues(account=None):
             raise GhError('담당 이슈의 다음 페이지를 읽을 수 없습니다')
         cursor = next_cursor
     return out, warnings
-
-
-_ISSUE_CONTEXT = '''
-query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    issue(number: $number) {
-      title url body state createdAt updatedAt
-      author { login }
-      assignees(first: 10) { nodes { login } }
-      labels(first: 20) { nodes { name } }
-      milestone { title dueOn }
-      issueType { name }
-      comments(last: 30) {
-        pageInfo { hasPreviousPage }
-        nodes { id url body createdAt author { login } }
-      }
-''' + _ISSUE_FIELDS + '''
-    }
-  }
-}
-'''
-
-
-def issue_context(repo, number, account=None):
-    """Jev 에 보낼 이슈 스냅샷. 본문과 최근 댓글만 잘라 담고, 잘린 곳은 incomplete 로 표시한다."""
-    owner, name = repo.split('/', 1)
-    payload = _gh_json(['api', 'graphql', '-f', 'query=' + _ISSUE_CONTEXT,
-                        '-f', 'owner=' + owner, '-f', 'name=' + name,
-                        '-F', 'number=%d' % number], timeout=30, account=account)
-    if payload.get('errors'):
-        raise GhError('이슈 조회 실패')
-    issue = ((payload.get('data') or {}).get('repository') or {}).get('issue')
-    if not issue:
-        raise GhError('이슈를 읽지 못했습니다')
-    incomplete = False
-    remaining = 30000
-
-    def clip(text):
-        nonlocal incomplete, remaining
-        text = text or ''
-        clipped = text[:min(4000, remaining)]
-        if len(clipped) != len(text):
-            incomplete = True
-        remaining -= len(clipped)
-        return clipped
-    sources = [{'id': 'issue', 'url': issue['url'], 'body': clip(issue.get('body')),
-                'author': (issue.get('author') or {}).get('login'), 'at': issue.get('createdAt')}]
-    comments = issue.get('comments') or {}
-    if (comments.get('pageInfo') or {}).get('hasPreviousPage'):
-        incomplete = True
-    for comment in comments.get('nodes') or []:
-        sources.append({'id': comment['id'], 'url': comment['url'], 'body': clip(comment.get('body')),
-                        'author': (comment.get('author') or {}).get('login'), 'at': comment.get('createdAt')})
-    milestone = issue.get('milestone') or {}
-    return {'repo': repo, 'number': number, 'title': issue['title'], 'state': issue.get('state'),
-            'type': (issue.get('issueType') or {}).get('name'),
-            'labels': [l.get('name') for l in (issue.get('labels') or {}).get('nodes') or []],
-            'assignees': [a.get('login') for a in (issue.get('assignees') or {}).get('nodes') or []],
-            'milestone': milestone.get('title'), 'milestoneDue': milestone.get('dueOn'),
-            'fields': issue_fields(issue), 'createdAt': issue.get('createdAt'), 'updatedAt': issue.get('updatedAt'),
-            'sources': sources, 'incomplete': incomplete}
 
 
 _REVIEW_THREADS_QUERY = """

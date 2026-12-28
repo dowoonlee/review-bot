@@ -10,6 +10,7 @@ import json
 import hashlib
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tarfile
 import tempfile
@@ -17,7 +18,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 
-from lib import github, images, reviewer, worktree, validation, resources, obligations, extensions
+from lib import github, images, reviewer, worktree, validation, resources, obligations, extensions, dependencies, vulnscan
 
 DEFAULT_IMAGE = 'mcr.microsoft.com/playwright:v1.58.2-noble'
 BROWSER_VERSION = '1.58.2'
@@ -139,7 +140,7 @@ image 를 적으면 봇이 head 의 그 Dockerfile 을 직접 빌드한 뒤 빌�
   image.user(기본 1000:1000)로 실행됩니다. 이 변경이 약속한 런타임 동작을 직접 확인하세요(예: 설치된 파일·버전,
   오프라인 설치 성공, 진입점 실행). 저장소 파일은 이미지에 COPY 된 것만 있습니다. 확인할 런타임 동작이 없으면 `true`.
   Dockerfile 의 RUN 자가 점검은 빌드가 성공하면 통과한 것입니다.
-- report·requires·requiredCases 는 쓸 수 없고 covers=["image-build"], required=true 로 둡니다.
+- report·requires·requiredCases 는 쓸 수 없고 covers=["image-build"], required=true 로 둡니다. image-vulnerability 필수 항목이면 covers에 "image-vulnerability"도 넣으세요. 봇이 기준선과 head를 동일 DB로 직접 스캔합니다.
 - image 항목은 최대 %d개입니다. 한 Dockerfile 이 여러 바탕 위에 올라가면 변경 위험이 다른 변형을 고르세요.
 - 워크플로의 레지스트리 로그인·push 는 실행할 수 없습니다. 이는 limitations 가 아니라 notes 에 적으세요.
 """
@@ -427,7 +428,8 @@ def _test(container, spec, cfg):
 
 def _run_test(container, spec, cfg, environment=None):
     environment = {**obligations.test_environment(spec, container.environment), **(environment or {})}
-    result = container.shell(spec['command'], cfg.get('testTimeoutSec', 900), check=False, environment=environment or None,
+    command = _with_probe_cleanup(spec['command'])
+    result = container.shell(command, cfg.get('testTimeoutSec', 900), check=False, environment=environment or None,
                              stage='테스트: ' + spec.get('name', ''))
     result.update({k: spec[k] for k in ('id', 'name', 'command', 'required', 'requiredCases', 'scopeReason', 'report', 'requires', 'covers', 'scopeChecks', 'artifactPaths') if k in spec})
     report = spec.get('report')
@@ -444,6 +446,27 @@ def _run_test(container, spec, cfg, environment=None):
         except (ExecutionError, OSError, ValueError, ET.ParseError) as exc:
             result.update(status='failed', reportError=str(exc)[:300])
     return result
+
+
+def _with_probe_cleanup(command):
+    """Remove self-contained, generated Python probes before the next check runs."""
+    leading_cd = re.match(r'^\s*cd\s+([\w./-]+)\s*&&\s*', command)
+    directory = Path(leading_cd[1] if leading_cd else '.')
+    script = command[leading_cd.end():] if leading_cd else command
+    relative_paths = re.findall(
+        r'(?m)^\s*cat\s*>\s*([\w./-]*\btest_zz_review_[\w-]+\.py)\s*<<', script)
+    paths = []
+    for relative in relative_paths:
+        path = directory / relative
+        if not path.is_absolute() and '..' not in path.parts:
+            paths.append(shlex.quote(str(Path('/work') / path)))
+    if not paths:
+        return command
+    guard = '\n'.join(
+        f'if [ -e {path} ] || [ -L {path} ]; then echo "Review probe already exists" >&2; exit 2; fi'
+        for path in paths)
+    cleanup = shlex.quote('rm -f -- ' + ' '.join(paths))
+    return f"{guard}\ntrap {cleanup} EXIT\n{command}"
 
 
 def compare_cases(head, base):
@@ -536,9 +559,43 @@ def _failure_signature(output):
             lines.add(re.sub(r'\s+', ' ', validation.without_incidentals(banner.group(1))))
             continue
         line = validation.without_incidentals(line.strip())
+        # pnpm·yarn 이 끝에 붙이는 종료 코드 한 줄은 오류가 아니라 그 메아리다. tsc 는
+        # 같은 오류라도 증분 정보를 새로 썼는지에 따라 1 과 2 를 오가므로(#10183), 이
+        # 줄을 서명에 넣으면 base 와 똑같은 실패가 이 PR 의 실패로 남는다.
+        if re.fullmatch(r'(?:ELIFECYCLE\s+|error\s+)?Command failed with exit code \d+\.?', line):
+            continue
         if line and re.search(r'error|fail|exception|panic', line, re.I):
-            lines.add(re.sub(r'\s+', ' ', line))
+            lines.update(_drift_operations(re.sub(r'\s+', ' ', line)))
     return lines
+
+
+def _drift_operations(line):
+    """`alembic check` names every drift operation on one line, in an order that changes
+    between runs of the same schema. Each operation is its own error, so the same drift
+    in another order is the same failure and one more operation is a new one. Any other
+    line, or a list that does not parse, stays whole."""
+    found = re.fullmatch(r'(.*New upgrade operations detected: )\[(.+)\]', line)
+    if not found:
+        return [line]
+    operations, depth, quote, start, body = [], 0, '', 0, found[2]
+    for index, char in enumerate(body):
+        if quote:
+            quote = '' if char == quote and body[index - 1] != '\\' else quote
+        elif char in '\'"':
+            quote = char
+        elif char in '([':
+            depth += 1
+        elif char in ')]':
+            depth -= 1
+            if depth < 0:
+                return [line]
+        elif char == ',' and not depth:
+            operations.append(body[start:index].strip())
+            start = index + 1
+    if depth or quote:
+        return [line]
+    operations.append(body[start:].strip())
+    return [found[1] + operation for operation in operations]
 
 
 def _ruff_format_signature(test):
@@ -771,6 +828,9 @@ def _plan(meta, files, cwd, cfg, requirements=None):
     template = Path(reviewer.ROOT, 'prompts/runtime.md').read_text()
     prompt = template.format(changes=reviewer._diff_block(files, reviewer.DIFF_CHAR_CEILING),
                              ci=json.dumps(meta.get('_ci_evidence') or github.ci_evidence(meta)))
+    prompt += reviewer.previous_review_block(meta)
+    if meta.get('_dependency_changes'):
+        prompt += '\n고정 base/head lock 비교 결과 (데이터): ' + json.dumps(meta['_dependency_changes'], ensure_ascii=False) + '\n'
     prompt += '\n컨테이너 자원 한도: memory=%s, cpus=%s. Node heap과 테스트 worker 수를 이 안에서 설정하세요.\n' % (
         cfg.get('memory', '6g'), cfg.get('cpus', 4))
     prompt += '\nPlaywright 브라우저 locale은 %s입니다. 화면의 번역 문자열과 API 경로를 실제 코드에서 확인하세요.\n' % cfg.get('browserLocale', 'ko-KR')
@@ -918,6 +978,36 @@ const until = async (check, message, timeout = 15000) => {
  const context = await browser.newContext({viewport:{width:1440,height:1000}, locale:''' + json.dumps(locale) + '''});
  const page = await context.newPage();
  page.setDefaultTimeout(15000);
+ let lastNavigationFailure;
+ page.on('requestfailed', request => {
+   if (!request.isNavigationRequest()) return;
+   // The browser can fail a navigation before Playwright associates a frame.
+   let frame;
+   try { frame = request.frame(); } catch {}
+   if (!frame || frame === page.mainFrame()) {
+     lastNavigationFailure = request.url() + ' — ' + request.failure()?.errorText;
+   }
+ });
+ const appDocumentUnavailable = () => page.url().startsWith('chrome-error:') ||
+   (page.url() === 'about:blank' && lastNavigationFailure);
+ const openApp = async url => {
+   const deadline = Date.now() + 30000;
+   for (;;) {
+     try {
+       const response = await page.goto(url, {timeout: Math.max(1, deadline - Date.now())});
+       if (!response || response.status() >= 400 || page.url().startsWith('chrome-error:')) {
+         throw new Error(response ? 'HTTP ' + response.status() + ' at ' + page.url() : 'no document response');
+       }
+       return response;
+     } catch (error) {
+       const remaining = deadline - Date.now();
+       if (remaining <= 0 || !/net::ERR_CONNECTION_(REFUSED|RESET|CLOSED)/.test(error.message)) {
+         throw new Error('app-navigation-failed: ' + url + ' — ' + error.message);
+       }
+       await new Promise(resolve => setTimeout(resolve, Math.min(500, remaining)));
+     }
+   }
+ };
  page.on('pageerror', error => console.error('pageerror:', error.message));
  page.on('console', message => { if (message.type() === 'error') console.error('browser-console:', message.text()); });
  let shots = 0;
@@ -928,8 +1018,12 @@ const until = async (check, message, timeout = 15000) => {
  };
  try {
 ''' + body + '''
+   if (appDocumentUnavailable()) throw new Error('browser did not reach the app');
    assert(shots > 0, 'No screenshots captured');
  } catch (error) {
+   if (appDocumentUnavailable()) {
+     console.error('app-navigation-failed:', lastNavigationFailure || page.url());
+   }
    await capture('failure').catch(() => {});
    console.error('failure-url:', page.url());
    console.error('failure-body:', (await page.locator('body').innerText().catch(() => '')).slice(0,4000));
@@ -1158,6 +1252,26 @@ def repository_tools(cwd, sha):
     return tools
 
 
+# Test suites can skip at collection time when a CLI is absent. Find explicit
+# shutil.which guards in selected test files before network isolation.
+_TEST_TOOLS = {'jq': 'jq', 'column': 'bsdextrautils', 'unzip': 'unzip', 'zip': 'zip'}
+
+
+def required_test_tools(cwd, sha, plan):
+    paths = set().union(*(obligations.command_paths(t.get('command') or '') for t in plan.get('tests', [])))
+    packages = set()
+    for path in paths:
+        if not obligations.TEST_FILE.search(path) or not path.endswith('.py') or '..' in Path(path).parts:
+            continue
+        proc = subprocess.run(['git', '-C', cwd, 'show', sha + ':' + path], capture_output=True, text=True, timeout=30)
+        if proc.returncode:
+            continue
+        for name in re.findall(r'\b(?:shutil\.)?which\(\s*["\']([\w-]+)["\']', proc.stdout):
+            if name in _TEST_TOOLS:
+                packages.add(_TEST_TOOLS[name])
+    return sorted(packages)
+
+
 def _retrying(cfg):
     return max(1, int(cfg.get('installAttempts', 3))), max(0, int(cfg.get('installRetryDelaySec', 30)))
 
@@ -1252,6 +1366,10 @@ def _provision(container, sha, cwd, cfg, plan, browser):
         container.shell('cd /opt/review-browser && npm install --no-audit --no-fund playwright@' +
                         evidence['image']['playwright'], setup_timeout, stage='봇 브라우저 드라이버 설치' + BOT_STAGE)
     extensions.provision(container, plan, setup_timeout)
+    test_tools = required_test_tools(cwd, sha, plan)
+    if test_tools:
+        container.shell('review-apt-install ' + ' '.join(test_tools), setup_timeout, stage='테스트 필수 CLI 설치' + BOT_STAGE)
+        evidence.setdefault('tools', {})['testPackages'] = test_tools
     if plan['setup'].strip():
         evidence['setup'] = container.shell(plan['setup'], setup_timeout, stage='계획 setup')
     attempts, delay = _retrying(cfg)
@@ -1273,15 +1391,26 @@ def _provision(container, sha, cwd, cfg, plan, browser):
     return evidence
 
 
-def _run_browser(container, plan, directory, cwd, cfg, soft=False):
+def _run_browser(container, plan, directory, cwd, cfg, soft=False, app_started=False):
     if plan['start'].strip():
         # Redirection is inside the container, never through a host shell.
         container.shell('(' + plan['start'] + ') > /evidence/app.log 2>&1', 120, detached=True, stage='앱 실행')
     script = Path(directory) / 'browser.cjs'
     script.write_text(_browser_script(plan['browser'], cfg.get('browserLocale', 'ko-KR'), soft=soft))
     container.copy(script, '/opt/review-browser/browser.cjs')
-    result = container.shell('node /opt/review-browser/browser.cjs', cfg.get('browserTimeoutSec', 300), check=False,
-                             stage='브라우저 시나리오')
+    app_log = None
+    try:
+        result = container.shell('node /opt/review-browser/browser.cjs', cfg.get('browserTimeoutSec', 300), check=False,
+                                 stage='브라우저 시나리오')
+    finally:
+        if plan['start'].strip() or app_started:
+            try:
+                app_log = container.shell('tail -c 12000 /evidence/app.log', 15, check=False, stage='앱 실행 로그')
+            except (ExecutionError, OSError, subprocess.SubprocessError) as exc:
+                app_log = {'log': None, 'output': '앱 실행 로그 수집 실패: ' + str(exc)}
+    if app_log:
+        result['appLog'] = app_log['log']
+        result['appOutput'] = app_log['output']
     if result['status'] != 'passed':
         result['failureKind'] = validation.failure_kind(result, browser=True)
     return result, _screenshots(container, directory, cwd)
@@ -1316,6 +1445,9 @@ def _browser_baseline(meta, plan, evidence, cwd, cfg, env, status):
         _provision(container, record['sha'], cwd, cfg, plan, browser=True)
         record['browser'], record['screenshots'] = _run_browser(container, plan, directory, cwd, cfg, soft=True)
         record['screenshotArtifacts'] = [str(directory / Path(p).name) for p in record['screenshots']]
+        if validation.browser_navigation_failed(record['browser']):
+            record['summary'] = '기준선 브라우저가 앱 페이지에 진입하지 못해 화면을 대조할 수 없습니다.'
+            return
         status('기준선 화면 대조')
         verdict = _compare_screens(plan, evidence, record, cwd, cfg)
         evidence['cost_usd'] += verdict.pop('cost_usd')
@@ -1470,7 +1602,7 @@ def _image_baseline(meta, evidence, cwd, cfg, env, status):
 
     A Dockerfile the PR adds has no base to compare with and stays failed.
     """
-    failed = [t for t in evidence['tests'] if t.get('image') and t['status'] == 'failed'
+    failed = [t for t in evidence['tests'] if t.get('image') and t['status'] == 'failed' and not t.get('vulnerabilityScan')
               and t.get('failureKind') == 'test' and not t.get('baselineAttempted')]
     if not failed or not cfg.get('baseline', True):
         return
@@ -1493,9 +1625,13 @@ def _image_baseline(meta, evidence, cwd, cfg, env, status):
 def _screen(container, meta, plan, evidence, directory, cwd, cfg, status, serve=True):
     """Run the browser plan, then judge the screens or classify the failed assertion."""
     evidence['browser'], evidence['screenshots'] = _run_browser(
-        container, plan if serve else dict(plan, start=''), directory, cwd, cfg)
+        container, plan if serve else dict(plan, start=''), directory, cwd, cfg,
+        app_started=not serve and bool(plan['start'].strip()))
     evidence['screenshotArtifacts'] = [str(directory / Path(p).name) for p in evidence['screenshots']]
-    if evidence['browser']['status'] == 'passed' and evidence['screenshots']:
+    if validation.browser_navigation_failed(evidence['browser']):
+        evidence['visual'] = {'status': 'incomplete', 'complete': False,
+                              'summary': '브라우저가 앱 페이지에 진입하지 못해 화면 시나리오를 검증하지 못했습니다.'}
+    elif evidence['browser']['status'] == 'passed' and evidence['screenshots']:
         status('스크린샷 실제 시각 검토')
         evidence['visual'] = _inspect(meta, plan, evidence, cwd, cfg)
         evidence['cost_usd'] += evidence['visual']['cost_usd']
@@ -1532,7 +1668,7 @@ def _repair_browser(container, meta, plan, evidence, directory, cwd, cfg, status
               '앱이 화면을 그리기 전에 mock 하지 않은 요청 때문에 크래시했다면 그 요청을 코드에서 확인한 응답 형태로 '
               'mock 하세요. 모든 시나리오 단계와 단언의 의도를 유지하세요. 단언을 지우거나 약화하거나 시나리오를 건너뛰어 '
               '통과시키지 마세요. 앱 서버는 같은 주소에서 이미 실행 중이고 setup 은 바꿀 수 없습니다. '
-              'page, context, browser, assert, capture(name), until(check, message, timeoutMs) 가 제공됩니다. '
+              'page, context, browser, assert, openApp(url), capture(name), until(check, message, timeoutMs) 가 제공됩니다. '
               '클릭·제출 뒤 바뀌는 상태는 until 로 최종 상태를 기다려 확인하세요. 같은 실수를 다른 단계에서도 '
               '반복하지 않았는지 스크립트 전체를 점검하세요.\n'
               'JSON만 출력: {"browser":"고친 스크립트 전체","changes":"무엇을 왜 고쳤는지"}\n' +
@@ -1666,6 +1802,10 @@ def _collect_once(meta, files, cwd, cfg, progress=None, env=None, previous=None,
         if progress:
             progress(message)
     try:
+        if any(dependencies.is_lock(f.get('filename') or '') for f in files):
+            merge_base = _merge_base(cwd, meta.get('baseRefOid'), meta['headRefOid'], env)
+            evidence['dependencyChanges'] = dependencies.summaries(files, cwd, merge_base, meta['headRefOid'], env)
+            meta = dict(meta, _dependency_changes=evidence['dependencyChanges'])
         if fixed_plan is not None:
             # A follow-up reruns an accepted plan with one command adjusted; asking the
             # planner again would let everything else drift.
@@ -1718,16 +1858,26 @@ def _collect_once(meta, files, cwd, cfg, progress=None, env=None, previous=None,
                                            browser=plan['visualApplicable'] and not visual_ci and not visual_reused))
         unstarted = {t.get('id') for t in (previous.get('baseline') or {}).get('tests') or []
                      if t.get('failureKind') == 'plan'}
+        base_outcomes = {validation.check_id(t): t for t in (previous.get('baseline') or {}).get('tests') or []
+                         if t.get('failureKind', 'test') == 'test'}
         for test in plan['tests']:
             if test.get('nativeArtifact'):
                 state = 'passed' if ci_replaces(meta, test) else 'not_run'
                 evidence['tests'].append(dict(test, status=state, source='ci'))
                 continue
             old = outcomes.get(test['id'])
-            if old and same_environment and old.get('status') == 'failed' and validation.failure_kind(old) == 'test':
+            # 저장된 'test' 분류는 그때의 규칙이다. 분류 규칙이 고쳐지면 같은 출력이 인프라
+            # 실패가 되므로(co#13756 의 Aborted), 물려받지 않고 저장된 출력으로 다시 가른다.
+            stale = old and not old.get('image') and old.get('failureKind') == 'test'
+            kind = validation.failure_kind({k: v for k, v in old.items() if k != 'failureKind'} if stale else old) if old else None
+            if old and same_environment and old.get('status') == 'failed' and kind == 'test':
                 kept = dict(old, **test, reused=True)
                 if old.get('id') in unstarted or (old.get('baseline') or {}).get('failureKind') == 'plan':
                     kept.pop('baselineAttempted', None)  # Base never ran it; that is not a comparison.
+                elif kept.get('baselineAttempted') and validation.check_id(old) in base_outcomes:
+                    # 같은 두 출력이라도 "base 와 같은 실패" 를 가르는 규칙은 봇이 고쳐지면
+                    # 달라진다(#10183). 예전 판정을 물려받지 않고 저장된 출력으로 다시 견준다.
+                    compare_cases(kept, base_outcomes[validation.check_id(old)])
                 evidence['tests'].append(kept)
                 continue
             if old and same_environment and validation.satisfied(old) and old.get('source') != 'ci' and old.get('report') == test.get('report'):
@@ -1740,8 +1890,13 @@ def _collect_once(meta, files, cwd, cfg, progress=None, env=None, previous=None,
                 continue
             if test.get('image'):
                 status('이미지 빌드·점검: ' + test['name'])
-                evidence['tests'].append(images.run(test, meta['headRefOid'], cwd, cfg,
-                                                    directory / 'images', _LIVE_CONTAINERS, env))
+                if obligations.VULNERABILITY in test.get('covers', []):
+                    merge_base = _merge_base(cwd, meta.get('baseRefOid'), meta['headRefOid'], env)
+                    targets = dependencies.scan_targets(test, files, evidence.get('dependencyChanges', []))
+                    outcome = images.run(test, meta['headRefOid'], cwd, cfg, directory / 'images', _LIVE_CONTAINERS, env, base_sha=merge_base, security_targets=targets)
+                else:
+                    outcome = images.run(test, meta['headRefOid'], cwd, cfg, directory / 'images', _LIVE_CONTAINERS, env)
+                evidence['tests'].append(outcome)
                 continue
             if ci_replaces(meta, test):
                 evidence['tests'].append(dict(test, status='passed', source='ci'))
@@ -1778,6 +1933,7 @@ def _collect_once(meta, files, cwd, cfg, progress=None, env=None, previous=None,
             except (OSError, subprocess.SubprocessError, ExecutionError) as exc:
                 evidence['status'] = 'incomplete'
                 evidence['limitations'].append('컨테이너 정리 실패: ' + str(exc)[:200])
+        vulnscan.cleanup(directory / 'images')
         (directory / 'result.json').write_text(json.dumps(evidence, ensure_ascii=False, indent=2))
     return evidence
 
@@ -1909,7 +2065,10 @@ def collect(meta, files, cwd, cfg, progress=None, env=None, previous=None):
         diagnostic = '\n'.join(evidence.get('limitations', [])) + '\n' + '\n'.join(
             t.get('output', '') + '\n' + t.get('reportError', '') + '\n' + t.get('diagnosis', '')
             for t in evidence.get('tests', []) if t['status'] != 'passed')
-        diagnostic += '\n' + (evidence.get('browser') or {}).get('output', '')
+        browser = evidence.get('browser') or {}
+        diagnostic += '\n' + browser.get('output', '')
+        if browser.get('status') == 'failed' and browser.get('appOutput'):
+            diagnostic += '\n앱 실행 로그:\n' + browser['appOutput'][-2500:]
         visual = evidence.get('visual') or {}
         if visual.get('status') == 'incomplete':
             diagnostic += '\n시각 검증 근거 부족: ' + visual.get('summary', '')

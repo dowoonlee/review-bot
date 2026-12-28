@@ -26,6 +26,26 @@ def page(nodes, cursor=None):
 
 
 class SentRequestsTests(unittest.TestCase):
+    def test_received_list_merges_review_requests_with_prs_assigned_to_me(self):
+        def row(number):
+            return {"repository": {"nameWithOwner": "org/repo"}, "number": number,
+                    "title": "T%d" % number, "author": {"login": "them"}}
+        with patch.object(github, "_gh_json", side_effect=[[row(1), row(2)], [row(2), row(3)]]) as query:
+            rows = github.review_requests(account="me")
+        self.assertEqual([r["number"] for r in rows], [1, 2, 3])
+        requested, assigned = (call.args[0] for call in query.call_args_list)
+        self.assertIn("--review-requested=@me", requested)
+        self.assertNotIn("--assignee=@me", requested)
+        # 본인 PR 은 담당자 검색에서 뺀다. `--` 뒤여야 gh 가 플래그로 읽지 않는다.
+        self.assertEqual(assigned[-3:], ["--assignee=@me", "--", "-author:@me"])
+        self.assertIn("--state=open", assigned)
+
+    @patch.object(github.time, "sleep")
+    def test_received_list_fails_whole_when_assigned_search_keeps_failing(self, _):
+        with patch.object(github, "_gh_json", side_effect=[[]] + [github.GhError("offline")] * 3):
+            with self.assertRaises(github.GhError):
+                github.review_requests()
+
     @patch.object(github, "whoami", return_value="me")
     def test_completed_requests_remain_but_unsolicited_reviews_do_not_qualify(self, _):
         with patch.object(github, "_gh_json", return_value=page([pr(), pr(2, False)])):

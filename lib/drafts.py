@@ -138,17 +138,22 @@ def _save(path, draft):
     os.replace(tmp, path)
 
 
+def read_pending(repo, number):
+    try:
+        with open(store.draft_payload_path(repo, number), encoding='utf-8') as source:
+            draft = json.load(source)
+    except (OSError, ValueError):
+        return {}
+    return draft if isinstance(draft, dict) else {}
+
+
 def user_intent(repo, number):
     """대기 중인 초안에 사람이 고른 게시 방식이 있으면 그 이벤트, 없으면 None.
 
     봇의 판정을 그대로 둔 초안이면 따를 사람의 방향이 없다. 재리뷰가 이어받은
     방향(`intent`)도 사람이 고른 것이므로 다음 재리뷰에 다시 넘긴다.
     """
-    try:
-        with open(store.draft_payload_path(repo, number), encoding='utf-8') as source:
-            draft = json.load(source)
-    except (OSError, ValueError):
-        return None
+    draft = read_pending(repo, number)
     if not (draft.get('override') or draft.get('intent')):
         return None
     event = draft.get('event')

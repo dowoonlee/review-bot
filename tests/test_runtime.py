@@ -24,6 +24,23 @@ GOOD = {'status': 'complete', 'testsApplicable': True, 'visualApplicable': True,
 
 
 class RejectedPlanTests(unittest.TestCase):
+    def test_generated_probe_is_removed_after_a_failed_test(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'service/tests').mkdir(parents=True)
+            command = ("cd service && cat > tests/test_zz_review_probe.py <<'PY'\n"
+                       "print('probe')\nPY\n"
+                       "test -f tests/test_zz_review_probe.py && exit 7")
+            script = runtime._with_probe_cleanup(command).replace('/work/', directory + '/')
+            result = subprocess.run(['bash', '-e', '-c', script], cwd=root, capture_output=True)
+            self.assertEqual(result.returncode, 7)
+            probe = root / 'service/tests/test_zz_review_probe.py'
+            self.assertFalse(probe.exists())
+            probe.write_text('existing file')
+            result = subprocess.run(['bash', '-e', '-c', script], cwd=root, capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(probe.read_text(), 'existing file')
+
     def test_rejected_plans_are_kept_with_their_reason(self):
         # #8990: three refusals left only a truncated log line; the plan itself was gone.
         plans = [dict(PLAN, services=['postgres']), dict(PLAN, services=[])]
@@ -160,6 +177,30 @@ class EvidenceTests(unittest.TestCase):
             runtime.collect(META, [], '/tmp', {})
         self.assertEqual(collect.call_count, 1)
 
+    def test_navigation_failure_with_assertion_and_screenshot_is_replanned(self):
+        for output in (
+            'failure-url: chrome-error://chromewebdata/\nAssertionError: chip missing',
+            'failure-url: about:blank\nError: app-navigation-failed: net::ERR_CONNECTION_REFUSED',
+        ):
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(runtime, '_screenshots', return_value=['/tmp/01.png']), \
+                    mock.patch.object(runtime, '_triage') as triage:
+                container = mock.Mock()
+                container.shell.side_effect = [
+                    {'status': 'passed'},
+                    {'status': 'failed', 'output': output},
+                    {'log': '/tmp/app.log', 'output': 'Vite exited'},
+                ]
+                evidence = {'cost_usd': 0}
+                runtime._screen(container, META, PLAN, evidence, Path(tmp), tmp, {}, lambda m: None)
+
+                self.assertEqual(evidence['browser']['failureKind'], 'plan')
+                self.assertEqual(evidence['browser']['appLog'], '/tmp/app.log')
+                self.assertEqual(evidence['browser']['appOutput'], 'Vite exited')
+                self.assertEqual(evidence['visual']['status'], 'incomplete')
+                self.assertFalse(runtime._needs_browser_baseline(evidence))
+                triage.assert_not_called()
+
 
 class BaselineTests(unittest.TestCase):
     """head 에서 실패한 명령을 base 에서 다시 돌려, 그 실패가 PR 탓인지 가린다."""
@@ -245,6 +286,32 @@ class BaselineTests(unittest.TestCase):
         self.assertTrue(any('기준선' in n for n in result['notes']))
         self.assertIn('실패', runtime.approval_block(result))
         self.assertEqual(result['status'], 'complete')     # 기준선 실패가 검증 전체를 깨지 않는다
+
+    def test_alembic_check_drift_is_compared_per_operation_not_by_order(self):
+        """alembic 은 같은 드리프트의 연산을 실행마다 다른 순서로 한 줄에 적는다 (co#12459)."""
+        def run(*operations):
+            listed = ', '.join(operations)
+            return {'command': 'python -m alembic check', 'status': 'failed', 'exitCode': 255,
+                    'output': 'ERROR [alembic.util.messaging] New upgrade operations detected: [%s]\n'
+                              '  FAILED: New upgrade operations detected: [%s]' % (listed, listed)}
+        kind = "('remove_column', None, 'aw_chat_sessions', Column('runtime_kind', VARCHAR(length=16), table=<aw_chat_sessions>))"
+        origin = ("('remove_column', None, 'aw_chat_sessions', "
+                  "Column('deferred_archive_origin', JSONB(astext_type=Text()), table=<aw_chat_sessions>))")
+        index = "('remove_index', Index('ix_a', <alembic.util.sqla_compat._textual_index_element object at 0x%s>))"
+        added = "('add_index', Index('ix_new', Column('request_id', TEXT(), table=<hub_space_events>)))"
+
+        reordered = run(origin, kind, index % 'ffff9b375400')
+        runtime._compare_outputs(reordered, run(kind, origin, index % 'ffffb3da2660'))
+        self.assertEqual(reordered['status'], 'baseline')
+        self.assertNotIn('baselineDiffers', reordered)
+
+        fewer = run(kind)                                  # base 의 드리프트 일부만 남은 head
+        runtime._compare_outputs(fewer, run(kind, origin))
+        self.assertEqual((fewer['status'], fewer.get('baselineDiffers')), ('baseline', True))
+
+        grown = run(origin, kind, added)                   # 이 PR 이 새로 만든 드리프트
+        runtime._compare_outputs(grown, run(kind, origin))
+        self.assertEqual(grown['status'], 'failed')
 
     def test_summary_labels_baseline_for_the_reader(self):
         body = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'review-bot'))['_summary_body']
@@ -498,7 +565,9 @@ class CollectionTests(unittest.TestCase):
                 Path(next(arg[9:] for arg in args if arg.startswith('--output='))).touch()
             return {'status': 'passed', 'exitCode': 0, 'output': ''}
         def shell(script, *a, **kw):
-            return {'status': 'failed' if script == 'npm test' else 'passed', 'exitCode': 1 if script == 'npm test' else 0}
+            failed = script == 'npm test'
+            return {'status': 'failed' if failed else 'passed', 'exitCode': int(failed),
+                    'log': '/tmp/command.log', 'output': ''}
         with mock.patch.object(runtime, '_plan', return_value=copy.deepcopy(PLAN)), \
                 mock.patch.object(runtime.Container, 'command', side_effect=command), \
                 mock.patch.object(runtime.Container, 'shell', side_effect=shell), \

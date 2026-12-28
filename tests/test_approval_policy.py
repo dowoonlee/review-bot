@@ -158,6 +158,46 @@ class DecisionTests(unittest.TestCase):
             self.assertEqual(reviewer.judge(META, {}, [], ['COMMENT'])['event'], 'COMMENT')
         self.assertNotIn('사람이 정한 게시 방식', run.call_args[0][0])
 
+    def test_draft_report_uses_observed_timings_and_ignores_unverified_points(self):
+        report = {
+            'whyNotApprove': '이미지 빌드 결과가 없습니다.',
+            'timingChecks': ['one', 'two', 'unrun', 'missing'],
+            'timingContext': '검증 명령별 단일 실행 시간',
+        }
+        tests = [
+            {'id': 'one', 'name': 'first', 'status': 'passed', 'durationSec': 1.5},
+            {'id': 'two', 'name': 'second', 'status': 'passed', 'durationSec': 2},
+            {'id': 'unrun', 'name': 'unrun', 'status': 'not_run'},
+        ]
+        saved = reviewer._review_report(report, tests)
+        self.assertEqual(saved['whyNotApprove'], report['whyNotApprove'])
+        self.assertEqual(saved['timing']['points'], [
+            {'name': 'first', 'seconds': 1.5}, {'name': 'second', 'seconds': 2},
+        ])
+        self.assertNotIn('timing', reviewer._review_report(report, tests[1:]))
+
+    def test_report_only_links_retained_material_findings_and_recorded_checks(self):
+        finding = dict(self.finding("required"), title="결과 조회 실패", path="script.sh", line=12)
+        dropped = dict(finding, title="게시에서 제외")
+        optional = dict(finding, title="선택 사항", severity="nit", disposition="optional")
+        details = {"observation": "실패를 정상으로 기록", "impact": "잘못된 통과 판단",
+                   "resolution": "실패 상태를 별도로 반환"}
+        report = reviewer._review_report({"judgments": [dict(details, findingId=0),
+                                                       dict(details, findingId=1),
+                                                       dict(details, findingId=2)]}, [])
+        saved = reviewer.final_review_report(report, [finding, dropped, optional], [finding, optional], [])
+        self.assertEqual(saved["judgments"], [
+            dict(details, title="결과 조회 실패", kind="required", path="script.sh", line=12)
+        ])
+        report = reviewer._review_report({"judgments": [dict(details, testId="build"),
+                                                       dict(details, testId="unrecorded")]}, [])
+        saved = reviewer.final_review_report(report, [], [], [
+            {"id": "build", "name": "이미지 빌드", "status": "baseline"}
+        ])
+        self.assertEqual(saved["judgments"], [
+            dict(details, title="이미지 빌드", kind="verification", status="baseline")
+        ])
+
     def test_intent_survives_a_guard_and_leaves_the_bot_verdict_to_revert_to(self):
         quiet = mock.patch.dict(self.bot['_carry_intent'].__globals__, {'_log': lambda *a: None})
         quiet.start(); self.addCleanup(quiet.stop)
@@ -339,6 +379,16 @@ class TestEvidenceTests(unittest.TestCase):
         self.assertEqual(head['status'], 'baseline')
         self.assertNotIn('baselineDiffers', head)
         self.assertEqual(runtime.approval_block(dict(GOOD, tests=[{'status': 'passed'}, head])), '')
+        # #10183: tsc exits 1 or 2 for the same errors; the wrapper's echo of that code is not an error.
+        head = {'name': 'type-check', 'status': 'failed', 'exitCode': 1,
+                'output': errors + ' ELIFECYCLE  Command failed with exit code 1.\n'}
+        runtime.compare_cases(head, {'status': 'failed', 'exitCode': 2, 'output': errors + ' ELIFECYCLE  Command failed with exit code 2.\n'})
+        self.assertEqual(head['status'], 'baseline')
+        self.assertNotIn('baselineDiffers', head)
+        # The echo alone names no error, so it proves nothing and the failure stays.
+        head = {'status': 'failed', 'exitCode': 1, 'output': ' ELIFECYCLE  Command failed with exit code 1.\n'}
+        runtime.compare_cases(head, {'status': 'failed', 'exitCode': 1, 'output': ' ELIFECYCLE  Command failed with exit code 1.\n'})
+        self.assertEqual(head['status'], 'failed')
         # A new error line is this PR's regression even when the old one is still there.
         head = {'status': 'failed', 'exitCode': 2, 'output': errors + 'src/new.ts(1,1): error TS2322: boom\n'}
         runtime.compare_cases(head, {'status': 'failed', 'exitCode': 2, 'output': errors})
@@ -502,6 +552,46 @@ class TestEvidenceTests(unittest.TestCase):
         self.assertTrue(result['tests'][0]['reused'])
         self.assertFalse(runtime.approval_block(result))
 
+    def test_stored_test_failure_killed_by_a_signal_is_run_again(self):
+        # co#13756: 예전 규칙이 'test' 로 적어 둔 Aborted 실패를 그대로 재사용하지 않는다.
+        spec = {'name': 'scope', 'command': 'tsc'}
+        plan = {'testsApplicable': True, 'visualApplicable': False, 'setup': '', 'tests': [spec],
+                'start': '', 'browser': '', 'scenarios': [], 'limitations': []}
+        previous = dict(GOOD, tests=[dict(spec, status='failed', exitCode=1, failureKind='test',
+                                          output='bash: line 1:  1054 Aborted                 node tsc\n')])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(reviewer, 'STATE_DIR', tmp), \
+                mock.patch.object(runtime, '_plan', return_value=plan), \
+                mock.patch.object(runtime, '_provision', return_value={}), \
+                mock.patch.object(runtime.Container, 'close'), \
+                mock.patch.object(runtime, '_test', return_value=dict(spec, status='passed')) as test:
+            result = runtime.collect(META, [], tmp, {}, previous=previous)
+        runtime._LIVE_CONTAINERS.clear()
+        self.assertEqual(test.call_count, 1)
+        self.assertFalse(result['tests'][0].get('reused'))
+        self.assertFalse(runtime.approval_block(result))
+
+    def test_reused_failure_is_compared_with_its_stored_base_output_again(self):
+        # #10183: the verdict of an older comparison rule must not outlive the rule.
+        errors = "src/old.test.tsx(1151,9): error TS2532: Object is possibly 'undefined'.\n"
+        spec = {'id': 'types', 'name': 'type-check', 'command': 'pnpm run type-check',
+                'scopeChecks': ['unit'], 'scopeReason': 'unit covers the changed behaviour'}
+        plan = {'testsApplicable': True, 'visualApplicable': False, 'setup': '',
+                'tests': [{'id': 'unit', 'name': 'unit', 'command': 'pytest'}, spec],
+                'start': '', 'browser': '', 'scenarios': [], 'limitations': []}
+        failed = dict(spec, status='failed', failureKind='test', exitCode=1, baselineAttempted=True,
+                      output=errors + ' ELIFECYCLE  Command failed with exit code 1.\n')
+        base = dict(spec, status='failed', failureKind='test', exitCode=2,
+                    output=errors + ' ELIFECYCLE  Command failed with exit code 2.\n')
+        previous = dict(GOOD, tests=[{'id': 'unit', 'name': 'unit', 'command': 'pytest', 'status': 'passed'}, failed],
+                        baseline={'status': 'complete', 'tests': [base]})
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(reviewer, 'STATE_DIR', tmp), \
+                mock.patch.object(runtime, '_plan', return_value=plan), \
+                mock.patch.object(runtime, 'Container') as container:
+            result = runtime.collect(META, [], tmp, {}, previous=previous)
+        container.assert_not_called()
+        self.assertEqual(result['tests'][1]['status'], 'baseline')
+        self.assertFalse(runtime.approval_block(result))
+
     def test_recovery_is_bounded_and_passes_successful_evidence_to_next_attempt(self):
         bad = dict(GOOD, status='incomplete', limitations=['setup failed'], cost_usd=1)
         with mock.patch.object(runtime, '_collect_once', side_effect=[bad, bad, GOOD]) as collect:
@@ -594,7 +684,8 @@ class RejudgeTests(unittest.TestCase):
         self.cfg['post'].update(dryRun=False, polish={'enabled': False})
         self.meta = dict(META, statusCheckRollup=[{'name': 'unit', 'conclusion': 'SUCCESS', 'status': 'COMPLETED'}])
         for name, value in [('active_account', 'me'), ('env_for', {}), ('pr_meta', self.meta),
-                            ('last_review_request', None), ('review_requester', None), ('pr_files', [FILE])]:
+                            ('last_review_request', None), ('review_requester', None), ('pr_files', [FILE]),
+                            ('pending_review', None)]:
             self.stack.enter_context(mock.patch.object(github, name, return_value=value))
         self.post = self.stack.enter_context(mock.patch.object(github, 'post_review'))
         self.stack.enter_context(mock.patch.dict(self.bot['process_pr'].__globals__, {'_log': lambda *_: None, '_verify_posted': lambda *_: None}))
@@ -620,6 +711,19 @@ class RejudgeTests(unittest.TestCase):
         self.assertEqual(checkpoints.watching(self.cfg), [])
         self.assertIn('skipped', self.process())
         self.assertEqual(self.post.call_count, 1)
+
+    def test_my_pending_review_turns_auto_publish_into_a_draft(self):
+        self.cfg['notify'] = {'enabled': False}
+        self.stack.enter_context(mock.patch.object(store, 'DRAFTS', self.temp.name))
+        self.stack.enter_context(mock.patch.object(
+            github, 'pending_review', return_value={'id': 7, 'html_url': 'https://x/review-7'}))
+        comment = self.stack.enter_context(mock.patch.object(github, 'post_issue_comment'))
+        result = self.process()
+        self.assertFalse(result['posted'])
+        self.assertIn('https://x/review-7', result['publishBlocked'])
+        self.post.assert_not_called()
+        comment.assert_not_called()
+        self.assertTrue(Path(result['draftPayload']).exists(), 'PENDING 을 정리한 뒤 게시할 초안이 남아야 한다')
 
     def test_same_evidence_reuses_judgment_across_delivery_mode_change(self):
         self.process()

@@ -94,6 +94,12 @@ struct RunRecord: Decodable, Identifiable, Sendable {
     var event: String?
     var reason: String?
     var decision: DecisionRecord?
+    var report: DraftReviewReport?
+    var runtime: RunVerification?
+    var reviewBody: String?
+    var author: String?
+    var requestedBy: String?
+    var requestedAt: String?
     var summary: String?
     var draft: String?
     var posted: Bool?
@@ -116,6 +122,7 @@ struct RunRecord: Decodable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case repo, number, title, account, sha, inline, demoted, dropped, botVersion
         case event, reason, decision, summary, draft, posted, at, error, degraded
+        case report, runtime, reviewBody, author, requestedBy, requestedAt
         case reviewDecision, lostAnchors, skipped, files, churn, headMoved
         case costUSD = "cost_usd"
         case agentErrors = "agent_errors"
@@ -137,6 +144,40 @@ struct RunRecord: Decodable, Identifiable, Sendable {
         f.timeZone = .current
         return f
     }()
+}
+
+struct ReviewPeople: Decodable, Sendable {
+    var author: String?
+    var requestedBy: String?
+}
+
+struct RunVerification: Decodable, Sendable {
+    struct Check: Decodable, Sendable {
+        var name: String?
+        var status: String?
+    }
+
+    var tests: [Check]?
+    var limitations: [String]?
+
+    var verification: String? {
+        let checks = (tests ?? []).compactMap { check -> String? in
+            guard let name = check.name, let status = check.status else { return nil }
+            return "- \(name): **\(Self.statusLabel(status))**"
+        }
+        let lines = checks + (limitations ?? []).map { "- 미확인 · \($0)" }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
+    static func statusLabel(_ status: String) -> String {
+        switch status {
+        case "passed": "통과"
+        case "failed": "실패"
+        case "baseline": "base에서도 실패"
+        case "not_run": "미실행"
+        default: status
+        }
+    }
 }
 
 /// reviewed.json 의 값 — 같은 커밋을 두 번 리뷰하지 않기 위한 지문.
@@ -426,6 +467,8 @@ struct DraftPayload: Decodable, Sendable, Identifiable {
     var account: String?
     var event: String?
     var reason: String?
+    var decision: DecisionRecord?
+    var report: DraftReviewReport?
     var body: String?
     var comments: [DraftComment]?
     var inline: Int?
@@ -463,17 +506,94 @@ struct DraftPayload: Decodable, Sendable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case repo, number, title, sha, account, event, reason, body, botVersion
+        case repo, number, title, sha, account, event, reason, decision, report, body, botVersion
         case comments, inline, demoted, dropped, at, requestedBy, author, humanCheck
         case costUSD = "cost_usd"
         case overridden = "override"
     }
 }
 
+struct DraftReviewReport: Decodable, Sendable {
+    struct Judgment: Decodable, Sendable {
+        var title: String
+        var kind: String
+        var path: String?
+        var line: Int?
+        var status: String?
+        var observation: String
+        var impact: String
+        var resolution: String?
+
+        var category: String {
+            switch kind {
+            case "required": "머지 전 수정"
+            case "uncertain": "작성자 확인"
+            default: status.map { "실행 검증 · \(RunVerification.statusLabel($0))" } ?? "실행 검증"
+            }
+        }
+    }
+
+    struct Timing: Decodable, Sendable {
+        struct Point: Decodable, Sendable {
+            var name: String
+            var seconds: Double
+        }
+
+        var points: [Point]
+        var context: String
+    }
+
+    struct Flow: Decodable, Sendable {
+        struct Branch: Decodable, Sendable {
+            var label: String
+            var result: String
+        }
+
+        var start: String
+        var steps: [String]?
+        var branches: [Branch]
+
+        var mermaid: String {
+            var lines = ["flowchart TD", "    start[\"\(Self.escape(start))\"]"]
+            var source = "start"
+            for (index, step) in (steps ?? []).enumerated() {
+                let target = "step\(index)"
+                lines.append("    \(source) --> \(target)[\"\(Self.escape(step))\"]")
+                source = target
+            }
+            for (index, branch) in branches.enumerated() {
+                lines.append("    \(source) -->|\"\(Self.escape(branch.label))\"| result\(index)[\"\(Self.escape(branch.result))\"]")
+            }
+            return lines.joined(separator: "\n")
+        }
+
+        private static func escape(_ label: String) -> String {
+            label.unicodeScalars.map { scalar in
+                switch scalar {
+                case "\n", "\r": " "
+                case "\"", "#", "&", "<", ">", "|", "`", "\\": "#\(scalar.value);"
+                default: String(scalar)
+                }
+            }.joined()
+        }
+    }
+
+    var change: String?
+    var intent: String?
+    var whyNotApprove: String?
+    var whyNotRequestChanges: String?
+    var nextCheck: String?
+    var flow: Flow?
+    var timing: Timing?
+    var judgments: [Judgment]?
+}
+
 /// 사용자가 초안의 이벤트를 바꾸기 전 판정. `review-bot drafts event` 가 남긴다.
 struct DraftOverride: Decodable, Sendable {
     var from: String?
     var at: String?
+    var reason: String?
+    var decision: DecisionRecord?
 }
 
 /// 리뷰 이벤트의 한국어 이름 — 배지·메뉴·명령 라벨이 같은 말을 쓴다.
@@ -635,41 +755,18 @@ struct Schedule: Decodable, Sendable {
 
 // MARK: - 나에게 할당된 이슈
 
-/// Jev 가 이슈 하나에 내린 판단. PR 대화용(JevDecision)과 답의 모양이 다르다.
-struct IssueDecision: Decodable, Sendable {
-    var status: String          // pending | ready | uncertain | stale | error
-    var state: String?          // actionable | blocked | needsInfo | resolved | unknown
-    var urgency: Double?
-    var confidence: Double?
-    var analyzedAt: String?
-    var error: String?
-    var incomplete: Bool?
-    var usable: Bool { status == "ready" && (confidence ?? 0) >= 0.8 }
-    var stateLabel: String? {
-        guard usable else { return nil }
-        return switch state {
-        case "actionable": "바로 착수 가능"
-        case "blocked": "다른 사람·의존성 대기"
-        case "needsInfo": "보고자 확인 필요"
-        case "resolved": "완료로 보임 · 닫기 검토"
-        default: nil
-        }
-    }
-    var statusLabel: String {
-        switch status {
-        case "ready": usable ? "Jev 분류" : "Jev 확신 부족"
-        case "uncertain": "Jev 확신 부족"
-        case "stale": "Jev · 새 변경 감지"
-        case "error": "Jev 오류"
-        default: "Jev 분류 대기"
-        }
-    }
-}
-
-/// 봇이 정한 정렬 점수. 출처가 Jev 면 분류 점수, 아니면 GitHub Priority 필드다.
+/// 봇이 정한 정렬 점수. GitHub Priority 필드에서 온다.
 struct IssueRank: Decodable, Sendable {
     var score: Double
-    var source: String          // jev | priority | none
+    var source: String          // priority | none
+}
+
+/// 프로젝트 보드의 Status 하나에 묶인 이슈들. status 가 nil 이면 보드에 없거나 Status 가 빈 것.
+struct IssueGroup: Identifiable, Sendable {
+    var status: String?
+    var issues: [AssignedIssue]
+    var id: String { status.map { "status:" + $0 } ?? "none" }
+    var title: String { status ?? "상태 없음" }
 }
 
 struct AssignedIssue: Decodable, Sendable, Identifiable {
@@ -688,8 +785,8 @@ struct AssignedIssue: Decodable, Sendable, Identifiable {
     var type: String?
     var priority: String?       // Urgent | High | Medium | Low — org 이슈 필드
     var targetDate: String?
-    var watched: Bool?
-    var jev: IssueDecision?
+    var status: String?         // 프로젝트 보드의 Status. 보드에 없으면 nil
+    var statusOrder: Int?       // 보드에서의 열 순서
     var rank: IssueRank?
 
     var id: String { "\(account):\(repo)#\(number)" }
@@ -720,6 +817,21 @@ struct AssignedIssue: Decodable, Sendable, Identifiable {
         if a.dueKey != b.dueKey { return a.dueKey < b.dueKey }
         if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt }
         return a.id < b.id
+    }
+
+    /// Status 별 묶음. 묶음은 보드의 열 순서대로, 상태 없는 것은 맨 뒤. 묶음 안은 받은 순서를 지킨다.
+    static func byStatus(_ issues: [AssignedIssue]) -> [IssueGroup] {
+        var groups: [String?: [AssignedIssue]] = [:]
+        var order: [String?: Int] = [:]
+        for issue in issues {
+            groups[issue.status, default: []].append(issue)
+            if let position = issue.statusOrder { order[issue.status] = min(order[issue.status] ?? position, position) }
+        }
+        return groups.map { IssueGroup(status: $0.key, issues: $0.value) }.sorted { a, b in
+            if (a.status == nil) != (b.status == nil) { return b.status == nil }
+            let (x, y) = (order[a.status] ?? Int.max, order[b.status] ?? Int.max)
+            return x != y ? x < y : a.title < b.title
+        }
     }
 }
 

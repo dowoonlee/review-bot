@@ -11,6 +11,9 @@ DB_HOST=127.0.0.1, DB_PORT=5432, DB_USER=reviewer, DB_PASSWORD=review-test-only,
 DB_NAME=review_test, DATABASE_URL(postgresql+asyncpg)을 주입합니다. 스키마 이름은 저장소
 기본값을 따르거나 databaseSetup과 테스트 명령에 같은 DB_SCHEMA_NAME을 명시하세요.
 호스트 DB·환경·시크릿은 사용하지 않습니다. DB 의존 테스트에는 requires=["postgres"]를 붙이세요.
+봇이 만드는 Python 테스트는 test_zz_review_*.py 이름을 쓰고 같은 명령에서 생성과 실행을 끝내세요.
+다른 검사에서 그 파일을 재사용하지 마세요. 봇은 테스트 명령이 끝나면 이런 임시 파일을 지웁니다.
+이전 검사 출력에 봇이 만든 파일이 포함되면 PR 실패로 이어받지 말고 깨끗한 상태에서 다시 확인하세요.
 databaseSetup은 네트워크 차단·DB 준비 후 실행합니다. 실제 저장소의 마이그레이션 명령으로
 스키마를 준비하세요. 필요한 패키지는 setup에서 설치합니다. create_all로 마이그레이션을
 대체하거나 테스트를 skip하지 마세요. DB가 필요 없으면 services=[]와 databaseSetup=""입니다.
@@ -53,10 +56,15 @@ extension-scenario가 requiredChecks에 있으면 setup에서 /work 아래 .mjs 
 모듈은 `export default async function ...`이며 cdp, evaluate(expression), sessionId, extensionId, manifest, assert, wait(fn,label)를 제공받습니다.
 evaluate는 실제 설치된 확장 페이지의 JavaScript 컨텍스트에서 실행합니다. CDP send(method,params,sessionId)로 실제 사용자 입력을 보내고
 변경 기능의 기대 결과를 단언하세요. 필요한 모의 서버는 setup/test에서 루프백에만 여세요. 단순 로딩 확인을 기능 검증으로 대신하지 마세요.
+dependency-tests는 lock이 바뀐 서비스의 실제 테스트를 필수로 실행하세요. uv 프로젝트는 repository가 고정한 uv 버전으로 setup에서 `uv sync --locked --group dev` 등 실제 필요한 그룹을 설치하고, 네트워크가 끊긴 뒤 `uv lock --check --offline`과 `uv run --locked --offline pytest`로 프로젝트의 변경 의존성을 사용하는 테스트를 검증하세요. CI에서 SKIPPED인 검사는 통과 증거가 없습니다. lock 경로의 프로젝트로 진입하거나 해당 프로젝트 테스트 경로를 명령 인자로 지정하고 covers=["dependency-tests"]를 적으세요.
+image-vulnerability 필수 항목은 각 경로를 최종 image.dockerfile로 선언하고 covers=["image-build","image-vulnerability"]로 지정합니다. 같은 DB의 Trivy base/head 비교는 봇이 수행합니다. 공통 베이스는 image.bases에 ARG 이름과 컨텍스트를 지정하고, 변경된 의존성이 설치되는 실제 서비스 이미지의 버전·import를 command로 확인하세요.
 작업 디렉터리는 /work이고 모든 shell은 bash -e -o pipefail입니다.
 Node/npm, Python, pip, uv, Chromium과 /opt/review-browser/node_modules/playwright가 제공됩니다.
 Python/pip는 /opt/review-python의 독립 환경이고 uv도 PATH에 있습니다.
 uv 프로젝트는 setup에서 uv sync --locked로 프로젝트 전용 .venv를 준비하세요.
+한 계획에 저장소 루트와 하위 서비스의 uv run 테스트가 모두 있으면 setup에서 각 프로젝트를
+별도로 uv sync --locked 하세요. 하위 서비스의 sync는 루트 .venv를 준비하지 않습니다.
+이전 필수 명령을 유지하는 재계획에서도 그 명령이 쓰는 모든 프로젝트의 의존성을 준비하세요.
 pytest 같은 테스트 도구가 pyproject 의 optional-dependencies·dependency-groups 에만 있으면
 `uv run` 이 설치하지 않습니다. CI workflow 가 같은 경로를 실행하는 명령(`--extra dev`, `--group` 등)을 읽고 그대로 따르세요.
 Rust 크레이트가 바뀌면 cargo test 로 검증하세요. 계획의 명령에 cargo/rustup 이 있으면 봇이
@@ -153,6 +161,9 @@ CI (테스트 이름이 관련 검증을 포함하는지 확인):
   큰 TypeScript 프로젝트는 컨테이너 메모리 한도 안에서 NODE_OPTIONS의
   --max-old-space-size를 지정하세요(예: 6GB 컨테이너에서 4096MB). 기본 2GB로 OOM이
   나거나 테스트 worker가 자원을 과점하지 않도록 실제 자원 한도를 따르세요.
+  저장소에 type-check·build 스크립트가 있으면 그 스크립트를 그대로 실행하고, 스크립트가 정한
+  --max-old-space-size보다 작은 값으로 같은 검사를 직접 다시 쓰지 마세요. 저장소 type-check가
+  이미 변경 파일을 포함하면 같은 범위를 확인하는 tsc 명령을 따로 만들지 않습니다.
 - setup은 의존성 설치·필요한 빌드만 합니다. tests는 종료 코드가 그대로 전달되는
   독립된 명령 배열입니다. 실패를 || true, 로그 출력 등으로 숨기지 마세요.
 - UI 변경은 실제 앱/기존 fixture를 start로 띄운 뒤 browser에서 Playwright로 조작하세요.
@@ -174,9 +185,12 @@ CI (테스트 이름이 관련 검증을 포함하는지 확인):
   import하세요. 생성한 fixture의 타입 오류를 PR의 type-check 실패로 혼동하지 마세요.
   재시도에서도 기존 scenarios는 유지됩니다. 실패한 시나리오를 지우거나 assertion을 약화해
   통과시키지 말고, 오류 화면·콘솔·원본 코드를 대조해 fixture와 선택자를 고치세요.
-- start는 포그라운드 서버 명령입니다 (127.0.0.1, 전용 컨테이너이므로 포트 충돌 없음).
+- start는 포그라운드 서버 명령입니다. 기존 테스트의 실행 명령과 URL을 함께 재사용하세요.
+  직접 Vite를 띄워 127.0.0.1로 접속할 때는 --host 127.0.0.1을 명시하세요.
 - browser는 async 함수 본문 JavaScript입니다. page, context, browser, assert(node:assert/strict),
-  capture(name), until(check, message, timeoutMs=15000)가 이미 제공됩니다. page.goto는 서버 준비 재시도를 직접 하세요.
+  openApp(url), capture(name), until(check, message, timeoutMs=15000)가 이미 제공됩니다.
+  모의 요청과 초기 스크립트를 등록한 뒤 첫 진입에는 await openApp(url)을 쓰세요.
+  openApp은 서버의 연결 거부를 재시도하고 진입 실패 시 오류를 던집니다. 이 오류를 삼키지 마세요.
   보조 페이지가 필요하면 context.newPage()를 쓰세요.
   클릭·제출·입력 뒤 비동기로 바뀌는 상태(버튼 활성/비활성, 요청 수, 표시 값, 로딩 안내)는
   isEnabled()/isVisible()/count()를 곧바로 단언하지 마세요. 그 순간은 아직 중간 상태일 수 있습니다.
@@ -220,6 +234,6 @@ JSON만 출력:
   "setup": "cd services/frontend && ...",
   "tests": [{{"name": "관련 단위 테스트", "command": "cd services/frontend && ...", "required": true, "scopeReason": "변경 동작과 공통 소비처를 검증하는 범위", "report": "results/unit.xml", "requires": [], "covers": [], "ciChecks": [], "ciReason": ""}}],
   "start": "cd services/frontend && ...",
-  "browser": "await page.goto('http://127.0.0.1:5173/...'); ...",
+  "browser": "await openApp('http://127.0.0.1:5173/...'); ...",
   "scenarios": ["실제 변경 동작과 기대 결과"],
   "limitations": [], "notes": []}}

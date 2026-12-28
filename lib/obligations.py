@@ -12,13 +12,14 @@ import re
 import shlex
 import subprocess
 from pathlib import Path
-from lib import extensions
+from lib import extensions, dependencies, validation
 
 MIGRATION = 'migration-roundtrip'
 CONFIG = 'config-contract'
 VISUAL = 'visual'
 RUST = 'cargo-test'
 IMAGE = 'image-build'
+VULNERABILITY = 'image-vulnerability'
 
 MIGRATION_PATH = re.compile(r'(^|/)(alembic|migrations)/versions/[^/]+\.py$')
 _REVISION = re.compile(r'^revision(?:\s*:\s*[^=]+)?\s*=\s*(["\'])([0-9a-zA-Z_]+)\1', re.M)
@@ -127,7 +128,7 @@ def changed_dockerfiles(files):
 
 def required_checks(files, cwd, image_build=False):
     """`image_build` is the repository's opt-in to bot-run image builds (lib/images.py)."""
-    checks = extensions.checks(files, cwd)
+    checks = extensions.checks(files, cwd) + dependencies.checks(files, cwd)
     dockerfiles = changed_dockerfiles(files) if image_build else []
     if dockerfiles:
         checks.append({
@@ -135,6 +136,22 @@ def required_checks(files, cwd, image_build=False):
             'needs': '바뀐 Dockerfile 마다 그것을 image.dockerfile(또는 image.bases[].dockerfile)로 빌드하는 '
                      'required 테스트. image 항목의 command 는 빌드된 이미지 안에서 네트워크 없이 도는 점검이고 '
                      'covers=["%s"] 를 적으세요.' % IMAGE})
+    if image_build and any((f.get('filename') or '').startswith('docs/security/') or
+                           re.search(r'\bCVE-\d{4}-\d+\b', f.get('patch') or '')
+                           for f in files):
+        targets = set(dockerfiles)
+        for f in files:
+            name = f.get('filename') or ''
+            if dependencies.is_lock(name):
+                candidate = posixpath.join(posixpath.dirname(name), 'Dockerfile')
+                if (Path(cwd) / candidate).is_file():
+                    targets.add(candidate)
+        if targets:
+            expected_cves = sorted({cve for f in files if f.get('filename') in targets
+                                    for line in (f.get('patch') or '').splitlines() if line.startswith('+') and not line.startswith('+++')
+                                    for cve in re.findall(r'\bCVE-\d{4}-\d+\b', line)})
+            checks.append({'kind': VULNERABILITY, 'paths': sorted(targets), 'expectedCves': expected_cves,
+                           'needs': '각 경로를 최종 image.dockerfile로 지정한 required image 검사에 covers=["image-build","image-vulnerability"]를 선언하세요. 봇이 같은 DB로 base/head를 스캔합니다. 서비스 Dockerfile의 ARG 베이스는 image.bases에 선언하세요.'})
     changed, tests = config_contract_tests(files, cwd)
     if tests:
         checks.append({
@@ -220,6 +237,12 @@ def plan_gaps(plan, checks):
                 gaps.append('%s: 봇의 확장 검사 명령이 없습니다' % label)
         if check['kind'] == extensions.SCENARIO and not any(extensions.scenario_matches(t, check) for t in tests):
             gaps.append('%s: 실제 확장 runner의 scenario 모듈이 필요합니다' % label)
+        if check['kind'] == dependencies.CHECK and not any(dependencies.matches(t, check, command_paths) for t in tests):
+            gaps.append('%s: 해당 서비스의 실행 테스트가 없습니다' % label)
+        if check['kind'] == VULNERABILITY:
+            declared = {(t.get('image') or {}).get('dockerfile') for t in tests if isinstance(t.get('image'), dict)}
+            if set(check['paths']) - declared:
+                gaps.append('%s: 각 최종 이미지를 직접 스캔하는 항목이 필요합니다' % label)
         if check['kind'] == IMAGE:
             built = {b.get('dockerfile') for t in tests if isinstance(t.get('image'), dict)
                      for b in [t['image']] + [x for x in t['image'].get('bases') or [] if isinstance(x, dict)]}
@@ -277,6 +300,37 @@ def approval_gaps(evidence, satisfied):
             covering = [t for t in covering if t.get('id') == expected['id'] and t.get('command') == expected['command'] and t.get('required', True) and t.get('source') != 'ci']
         if check['kind'] == extensions.SCENARIO:
             covering = [t for t in covering if extensions.scenario_matches(t, check) and t.get('source') != 'ci']
+        if check['kind'] == dependencies.CHECK:
+            covering = [t for t in covering if dependencies.matches(t, check, command_paths) and t.get('source') != 'ci']
+        if check['kind'] == VULNERABILITY:
+            verified = {(t.get('image') or {}).get('dockerfile') for t in covering if t.get('required', True) and t.get('source') != 'ci' and satisfied(t) and (t.get('vulnerabilityScan') or {}).get('status') == 'passed'}
+            missing = set(check['paths']) - verified
+            if missing:
+                gaps.append('image-vulnerability 미검증: ' + ', '.join(sorted(missing)))
+                continue
+            scans = [t.get('vulnerabilityScan', {}) for t in covering if (t.get('image') or {}).get('dockerfile') in verified]
+            for cve in check.get('expectedCves', []):
+                rows = [row for scan in scans for row in scan.get('targets', {}).get('cves', []) if row['id'] == cve]
+                if any(row['head'] for row in rows):
+                    gaps.append('%s: head에도 검출되어 취약점 제거 미확인' % cve)
+                elif not any(row['base'] for row in rows):
+                    gaps.append('%s: 동일 DB에서 base 검출 결과가 없어 제거 효과 미확인' % cve)
+            for lock in evidence.get('dependencyChanges', []):
+                if not lock.get('changes'):
+                    continue
+                packages = {item['package'] for item in lock['changes'] if item['before'] != item['after']}
+                if not packages:
+                    continue
+                dockerfile = posixpath.join(posixpath.dirname(lock['path']), 'Dockerfile')
+                matching = [t.get('vulnerabilityScan', {}) for t in covering if (t.get('image') or {}).get('dockerfile') == dockerfile]
+                if not matching:
+                    continue
+                rows = [row for scan in matching for row in scan.get('targets', {}).get('packages', []) if row['package'] in packages]
+                if not any(set(map(tuple, row['base'])) - set(map(tuple, row['head'])) for row in rows):
+                    gaps.append('%s: 변경 의존성의 취약점 제거가 동일 DB에서 재현되지 않았습니다' % lock['path'])
+            continue
+        if check['kind'] == CONFIG and any(t.get('status') == 'baseline' and t.get('cases') and not any(c.get('status') in ('failed', 'flaky') or c.get('baselineDiffers') for c in t['cases']) and validation.required_cases(t) and validation.required_cases(t) <= {c['id'] for c in t['cases'] if c['status'] == 'passed'} for t in covering):
+            continue
         if not any(satisfied(t) for t in covering):
             state = ', '.join('%s: %s' % (t.get('name'), t.get('status')) for t in covering) or '검증 항목 없음'
             gaps.append('%s (%s) — %s' % (check['kind'], ', '.join(check['paths']), state))

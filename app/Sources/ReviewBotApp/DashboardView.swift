@@ -207,7 +207,7 @@ struct DashboardView: View {
                             // 메뉴에서 알고 싶은 것은 총수가 아니라 "지금 급한 게 몇 개냐" 다.
                             Text("\(urgent)").f(.caption2, .semibold, digits: true)
                                 .foregroundStyle(.orange)
-                                .help("긴급·높음으로 분류된 이슈 \(urgent)건")
+                                .help("Priority 가 Urgent·High 인 이슈 \(urgent)건")
                         } else if let total = store.status?.issues?.count, total > 0 {
                             Text("\(total)").f(.caption2, digits: true).foregroundStyle(.secondary)
                         }
@@ -476,7 +476,7 @@ struct DashboardView: View {
         case .settings:
             SettingsPaneView()
         case .draft(let id):
-            if let d = store.drafts.first(where: { $0.id == id }) { DraftDetailView(draft: d) }
+            if let d = store.drafts.first(where: { $0.id == id }) { DraftDetailView(draft: d).id(d.id) }
             else { ContentUnavailableView("게시했거나 사라진 초안입니다", systemImage: "tray") }
         case .run(let id):
             if let r = store.runs.first(where: { $0.id == id }) { RunDetailView(run: r) }

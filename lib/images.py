@@ -21,7 +21,7 @@ import time
 import uuid
 from pathlib import Path
 
-from lib import resources
+from lib import resources, vulnscan
 
 _PATH = re.compile(r'[A-Za-z0-9._@+-]+(/[A-Za-z0-9._@+-]+)*')
 _ARG = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
@@ -261,7 +261,24 @@ def failure_kind(output):
     return 'environment' if _UNREACHABLE.search(output or '') else 'test'
 
 
-def run(test, sha, cwd, cfg, directory, live=None, env=None):
+def _build_declared(session, cwd, sha, image, bundle, env=None):
+    arguments, replaced = dict(image.get('buildArgs') or {}), []
+    for base in image.get('bases') or []:
+        tag, built, swapped = _build(session, cwd, sha, base, dict(base.get('buildArgs') or {}), bundle, env)
+        replaced += swapped
+        if built['exitCode']:
+            raise _Failed(built, '바탕 이미지 빌드 실패: ' + base['dockerfile'])
+        arguments[base['arg']] = tag
+    tag, built, swapped = _build(session, cwd, sha, image, arguments, bundle, env)
+    replaced += swapped
+    if built['exitCode']:
+        raise _Failed(built, '이미지 빌드 실패: ' + image['dockerfile'])
+    inspected = subprocess.run(['docker', 'image', 'inspect', '--format', '{{.Os}}/{{.Architecture}}', tag],
+                               capture_output=True, text=True, timeout=30, env=session.environment)
+    return tag, inspected.stdout.strip() or None, replaced
+
+
+def run(test, sha, cwd, cfg, directory, live=None, env=None, base_sha=None, security_targets=None):
     """Build the declared image from `sha` and run the check in it without a network."""
     result = {k: test[k] for k in ('id', 'name', 'command', 'required', 'scopeReason', 'covers', 'image') if k in test}
     result.update(status='failed', exitCode=None, output='', durationSec=0)
@@ -272,20 +289,8 @@ def run(test, sha, cwd, cfg, directory, live=None, env=None):
         image = test['image']
         session = _Session(directory, cfg, live)
         bundle = ca_bundle(cfg)
-        arguments, replaced = dict(image.get('buildArgs') or {}), []
-        for base in image.get('bases') or []:
-            tag, built, swapped = _build(session, cwd, sha, base, dict(base.get('buildArgs') or {}), bundle, env)
-            replaced += swapped
-            if built['exitCode']:
-                raise _Failed(built, '바탕 이미지 빌드 실패: ' + base['dockerfile'])
-            arguments[base['arg']] = tag
-        tag, built, swapped = _build(session, cwd, sha, image, arguments, bundle, env)
-        replaced += swapped
-        if built['exitCode']:
-            raise _Failed(built, '이미지 빌드 실패: ' + image['dockerfile'])
-        inspected = subprocess.run(['docker', 'image', 'inspect', '--format', '{{.Os}}/{{.Architecture}}', tag],
-                                   capture_output=True, text=True, timeout=30, env=session.environment)
-        result['built'] = {'platform': inspected.stdout.strip() or None, 'network': 'none',
+        tag, platform, replaced = _build_declared(session, cwd, sha, image, bundle, env)
+        result['built'] = {'platform': platform, 'network': 'none',
                            'user': image.get('user', '1000:1000'),
                            'caInjectedInto': sorted(set(replaced))}
         if replaced:
@@ -312,6 +317,20 @@ def run(test, sha, cwd, cfg, directory, live=None, env=None):
         result['status'] = 'passed' if checked['exitCode'] == 0 else 'failed'
         if result['status'] == 'failed':
             result['failureKind'] = 'test'
+        if result['status'] == 'passed' and 'image-vulnerability' in test.get('covers', []):
+            try:
+                if not base_sha:
+                    raise vulnscan.ScanError('기준선 커밋 없음')
+                base_tag, base_platform, _ = _build_declared(session, cwd, base_sha, image, bundle, env)
+                if not platform or base_platform != platform:
+                    raise vulnscan.ScanError('base/head 이미지 아키텍처 불일치')
+                result['vulnerabilityScan'] = vulnscan.compare(session, base_tag, tag, bundle, platform, security_targets)
+                result['vulnerabilityScan'].update(baseSha=base_sha, headSha=sha)
+                if result['vulnerabilityScan']['status'] == 'failed':
+                    result.update(status='failed', failureKind='test', exitCode=1, diagnosis='새 High/Critical 취약점 또는 등급 상승')
+            except (vulnscan.ScanError, _Failed, Unavailable, PlanError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                result['vulnerabilityScan'] = {'status': 'incomplete', 'reason': str(exc)[:1500]}
+                result.update(status='failed', failureKind='environment', diagnosis='취약점 비교 미완료: ' + str(exc)[:500])
     except _Failed as exc:
         result.update({k: exc.result[k] for k in ('exitCode', 'log', 'output')})
         result['failureKind'] = failure_kind(exc.result['output'])

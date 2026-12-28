@@ -116,6 +116,37 @@ class PublishLockTests(PRLockTests):
         self.assertIn('게시 실패', run['error'])
         self.assertEqual((run['sha'], run['headNow']), ('old', 'new'))
 
+    def test_publish_stops_on_my_pending_review_and_keeps_the_draft(self):
+        Path(store.draft_payload_path('o/r', 9103)).write_text(json.dumps(
+            {'repo': 'o/r', 'number': 9103, 'title': 't', 'sha': 'abc', 'baseSha': 'base',
+             'event': 'APPROVE', 'body': 'b'}))
+        cfg = {'repos': {'o/r': {'account': 'me'}}, 'post': {'approveNeedsGreenCi': False},
+               'notify': {'enabled': False}}
+        comment = mock.Mock()
+        with mock.patch.object(github, 'whoami', return_value='me'), \
+                mock.patch.object(github, 'pr_meta', return_value={
+                    'state': 'OPEN', 'headRefOid': 'abc', 'baseRefOid': 'base'}), \
+                mock.patch.object(github, '_post', side_effect=github.GhError('HTTP 422')), \
+                mock.patch.object(github, '_gh', return_value=json.dumps(
+                    {'id': 7, 'html_url': 'https://x/review-7', 'body': ''}) + '\n'), \
+                mock.patch.object(github, 'post_issue_comment', comment), \
+                mock.patch.object(store, 'LOG', str(self.root / 'runs.jsonl')):
+            code = self.bot['_publish']('o/r', 9103, cfg)
+        self.assertEqual(code, 1)
+        comment.assert_not_called()
+        self.assertEqual(len(store.pending_drafts()), 1, 'PENDING 을 정리한 뒤 다시 게시할 초안이 남아야 한다')
+        self.assertFalse((store.load().get('o/r#9103') or {}).get('posted'))
+        run = json.loads((self.root / 'runs.jsonl').read_text().splitlines()[-1])
+        self.assertTrue(run['pendingReview'])
+        self.assertIn('https://x/review-7', run['error'])
+
+    def test_post_review_keeps_the_original_error_without_a_pending_review(self):
+        with mock.patch.object(github, '_post', side_effect=github.GhError('HTTP 422')), \
+                mock.patch.object(github, '_gh', return_value=''):
+            with self.assertRaises(github.GhError) as raised:
+                github.post_review('o/r', 1, 'abc', 'b', [], event='APPROVE')
+        self.assertNotIsInstance(raised.exception, github.PendingReviewError)
+
     def test_reconcile_leaves_a_draft_someone_is_publishing(self):
         data = {'repo': 'o/r', 'number': 1, 'sha': 'abc', 'event': 'COMMENT'}
         Path(store.draft_payload_path('o/r', 1)).write_text(json.dumps(data))

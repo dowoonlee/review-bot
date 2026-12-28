@@ -1,16 +1,9 @@
-import copy
-import json
-import tempfile
 import unittest
 from unittest.mock import patch
-from lib import issues, insight_api, github, store, selection, cleanup
+from lib import issues, github
 
-REGISTERED = {'enabled': True, 'model': 'jev-latest', 'registration': 'generation1', 'keyReady': True}
 ISSUE = {'repo': 'org/repo', 'number': 7, 'updatedAt': 'now', 'priority': 'Low', 'account': 'me'}
-CFG = {'repos': {'org/repo': {}, 'org/off': {'enabled': False}}}
-RESULT = {'state': 'actionable', 'urgency': 1.8, 'confidence': 0.9, 'inputTokens': 10, 'outputTokens': 2}
-CONTEXT = {'title': 'Fix login', 'sources': [{'id': 'issue', 'body': 'Production login fails', 'url': 'https://github.com/org/repo/issues/7'}],
-           'fields': {'Priority': 'Low'}, 'incomplete': False}
+STATUS_FIELD = {'options': [{'name': 'Todo'}, {'name': 'In progress'}, {'name': 'Resolved'}]}
 
 SEARCH_NODE = {
     'number': 7, 'title': 'Fix login', 'url': 'https://github.com/org/repo/issues/7',
@@ -24,24 +17,20 @@ SEARCH_NODE = {
             {'id': 'OPT_URGENT', 'name': 'Urgent'}, {'id': 'OPT_HIGH', 'name': 'High'}]}},
         {'value': '2026-10-20', 'field': {'name': 'Target date'}},
     ]},
+    # 첫 프로젝트에는 Status 가 비어 있다 — 값이 있는 다음 프로젝트 것을 쓴다.
+    'projectItems': {'nodes': [
+        {'fieldValueByName': None},
+        {'fieldValueByName': {'name': 'In progress', 'field': STATUS_FIELD}},
+    ]},
 }
 
 
+def _page(nodes, more=False, cursor=None):
+    return {'data': {'search': {'issueCount': len(nodes), 'nodes': nodes,
+                                'pageInfo': {'hasNextPage': more, 'endCursor': cursor}}}}
+
+
 class IssueTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        for name, value in {'STATE_DIR': self.temp.name, 'DRAFTS': self.temp.name + '/drafts',
-                            'REVIEWED': self.temp.name + '/reviewed.json'}.items():
-            p = patch.object(store, name, value); p.start(); self.addCleanup(p.stop)
-
-    def refresh(self, issue=ISSUE, context=CONTEXT, registered=REGISTERED, result=RESULT):
-        with patch.object(selection, 'registration', return_value=registered), \
-             patch.object(github, 'issue_context', return_value=copy.deepcopy(context)), \
-             patch.object(insight_api, 'call', return_value=result) as call:
-            issues.refresh([('me', dict(issue))], CFG, lambda _: None)
-            return call.call_count
-
     def test_search_rows_resolve_priority_option_names_without_hardcoded_ids(self):
         page = {'data': {'search': {'issueCount': 1, 'pageInfo': {'hasNextPage': False},
                                     'nodes': [SEARCH_NODE]}}}
@@ -52,6 +41,7 @@ class IssueTests(unittest.TestCase):
         self.assertEqual((row['repo'], row['number'], row['priority'], row['targetDate']), ('org/repo', 7, 'High', '2026-10-20'))
         self.assertEqual(row['labels'], ['project:CO', 'company:공통'])
         self.assertEqual((row['milestone'], row['type'], row['comments'], row['account']), ('Sprint 12', 'Bug', 3, 'me'))
+        self.assertEqual((row['status'], row['statusOrder']), ('In progress', 1))
 
     def test_search_stops_at_cap_with_a_warning_instead_of_silently_truncating(self):
         def page(cursor):
@@ -63,75 +53,53 @@ class IssueTests(unittest.TestCase):
         self.assertEqual(len(rows), github.ASSIGNED_ISSUES_CAP)
         self.assertEqual(len(warnings), 1)
 
-    def test_rank_prefers_ready_jev_then_priority_field_then_medium(self):
-        self.assertEqual(issues.rank(ISSUE, {'status': 'ready', 'urgency': 1.8}), {'score': 1.8, 'source': 'jev'})
-        self.assertEqual(issues.rank(ISSUE, {'status': 'stale', 'urgency': 1.8}), {'score': 0.5, 'source': 'priority'})
-        self.assertEqual(issues.rank(dict(ISSUE, priority='Urgent'), None), {'score': 2.0, 'source': 'priority'})
-        self.assertEqual(issues.rank(dict(ISSUE, priority=None), None), {'score': 1.0, 'source': 'none'})
+    def test_status_is_none_when_issue_is_on_no_board_or_status_is_empty(self):
+        self.assertEqual(github.issue_status({}), (None, None))
+        self.assertEqual(github.issue_status({'projectItems': {'nodes': [{'fieldValueByName': None}]}}), (None, None))
+        # 옵션 표가 없어도 이름은 살린다 — 순서만 모른다.
+        self.assertEqual(github.issue_status({'projectItems': {'nodes': [{'fieldValueByName': {'name': 'Todo'}}]}}),
+                         ('Todo', None))
 
-    def test_only_watched_repos_are_classified_and_unwatched_show_no_jev(self):
-        with patch.object(selection, 'registration', return_value=REGISTERED), \
-             patch.object(github, 'issue_context') as context, patch.object(insight_api, 'call') as call:
-            issues.refresh([('me', dict(ISSUE, repo='org/off')), ('me', dict(ISSUE, repo='org/other'))], CFG, lambda _: None)
-            context.assert_not_called(); call.assert_not_called()
-        self.assertIsNone(issues.view({}, REGISTERED, 'me', dict(ISSUE, repo='org/other'), CFG))
-        self.assertIsNone(issues.view({}, {'enabled': False}, 'me', ISSUE, CFG))
-        self.assertEqual(issues.view({}, REGISTERED, 'me', ISSUE, CFG), {'status': 'pending'})
+    def test_unreadable_project_status_falls_back_to_plain_list_with_a_warning(self):
+        plain = {k: v for k, v in SEARCH_NODE.items() if k != 'projectItems'}
+        calls = []
 
-    def test_unregistered_never_calls_helper(self):
-        self.assertEqual(self.refresh(registered={'enabled': False}), 0)
-        self.assertFalse(issues.path().exists())
+        def fake(args, **_):
+            query = next(a for a in args if a.startswith('query='))
+            calls.append('projectItems' in query)
+            if 'projectItems' in query:
+                return {'data': None, 'errors': [{'type': 'INSUFFICIENT_SCOPES'}]}
+            return _page([plain])
+        with patch.object(github, '_gh_json', side_effect=fake):
+            rows, warnings = github.assigned_issues(account='me')
+        self.assertEqual(calls, [True, False])
+        self.assertEqual([(r['number'], r['status']) for r in rows], [(7, None)])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('read:project', warnings[0])
 
-    def test_unchanged_issue_skips_fetch_and_changed_issue_reclassifies(self):
-        self.assertEqual(self.refresh(), 1)
-        with patch.object(selection, 'registration', return_value=REGISTERED), \
-             patch.object(github, 'issue_context') as context, patch.object(insight_api, 'call') as call:
-            issues.refresh([('me', dict(ISSUE))], CFG, lambda _: None)
-            context.assert_not_called(); call.assert_not_called()
-        # 갱신 시각만 바뀌고 내용이 같으면 (라벨만 건드린 경우) 조회는 하되 Jev 는 다시 부르지 않는다.
-        self.assertEqual(self.refresh(issue=dict(ISSUE, updatedAt='later')), 0)
-        self.assertEqual(issues.view(issues.load(), REGISTERED, 'me', dict(ISSUE, updatedAt='later'), CFG)['status'], 'ready')
-        changed = copy.deepcopy(CONTEXT); changed['sources'][0]['body'] = 'now fixed'
-        self.assertEqual(self.refresh(issue=dict(ISSUE, updatedAt='later2'), context=changed), 1)
-        view = issues.view(issues.load(), REGISTERED, 'me', dict(ISSUE, updatedAt='later2'), CFG)
-        self.assertEqual((view['status'], view['state'], view['urgency']), ('ready', 'actionable', 1.8))
-        self.assertEqual(issues.view(issues.load(), REGISTERED, 'me', dict(ISSUE, updatedAt='later3'), CFG)['status'], 'stale')
-        self.assertEqual(issues.view(issues.load(), dict(REGISTERED, registration='g2'), 'me', dict(ISSUE, updatedAt='later2'), CFG)['status'], 'pending')
+    def test_status_fallback_restarts_paging_and_a_plain_failure_still_raises(self):
+        plain = {k: v for k, v in SEARCH_NODE.items() if k != 'projectItems'}
+        answers = iter([_page([SEARCH_NODE], more=True, cursor='c1'), github.GhError('boom'),
+                        _page([dict(plain, number=1)], more=True, cursor='p1'), _page([dict(plain, number=2)])])
 
-    def test_uncertain_incomplete_and_invalid_answers(self):
-        self.assertEqual(issues.decision(dict(RESULT, confidence=0.5))['status'], 'uncertain')
-        self.assertEqual(issues.decision(dict(RESULT, state='unknown'))['status'], 'uncertain')
-        for field, value in [('urgency', float('nan')), ('urgency', 3), ('confidence', True), ('state', 'invented')]:
-            with self.assertRaises(ValueError):
-                issues.decision(dict(RESULT, **{field: value}))
-        self.refresh(context=dict(CONTEXT, incomplete=True))
-        self.assertEqual(next(iter(issues.load().values()))['status'], 'uncertain')
+        def fake(args, **_):
+            answer = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        with patch.object(github, '_gh_json', side_effect=fake):
+            rows, warnings = github.assigned_issues()
+        # Status 를 읽던 첫 페이지는 버리고 처음부터 다시 읽는다 — 섞이거나 중복되지 않는다.
+        self.assertEqual([r['number'] for r in rows], [1, 2])
+        self.assertEqual(len(warnings), 1)
+        with patch.object(github, '_gh_json', return_value={'errors': [{'message': 'x'}]}):
+            with self.assertRaises(github.GhError):
+                github.assigned_issues()
 
-    def test_failure_is_recorded_without_detail_retried_and_cache_is_private(self):
-        with patch.object(selection, 'registration', return_value=REGISTERED), \
-             patch.object(github, 'issue_context', side_effect=github.GhError('private detail')):
-            issues.refresh([('me', dict(ISSUE))], CFG, lambda _: None)
-        row = next(iter(issues.load().values()))
-        self.assertEqual(row['status'], 'error')
-        self.assertNotIn('private detail', json.dumps(row))
-        self.assertEqual(issues.rank(ISSUE, row)['source'], 'priority')
-        self.assertEqual(self.refresh(), 1)
-        self.assertEqual(issues.path().stat().st_mode & 0o777, 0o600)
-
-    def test_per_tick_cap_takes_least_recently_checked_first(self):
-        rows = [('me', dict(ISSUE, number=n)) for n in range(issues.PER_TICK + 2)]
-        with patch.object(selection, 'registration', return_value=REGISTERED), \
-             patch.object(github, 'issue_context', return_value=copy.deepcopy(CONTEXT)), \
-             patch.object(insight_api, 'call', return_value=RESULT) as call:
-            issues.refresh(rows, CFG, lambda _: None)
-            self.assertEqual(call.call_count, issues.PER_TICK)
-            issues.refresh(rows, CFG, lambda _: None)
-            self.assertEqual(call.call_count, issues.PER_TICK + 2)
-
-    def test_cleanup_includes_issue_cache(self):
-        issues.save({'a': dict(ISSUE), 'b': dict(ISSUE, number=8)})
-        cleanup.clean_pr('org/repo', 7)
-        self.assertEqual(list(issues.load()), ['b'])
+    def test_rank_uses_priority_field_then_medium(self):
+        self.assertEqual(issues.rank(dict(ISSUE, priority='Urgent')), {'score': 2.0, 'source': 'priority'})
+        self.assertEqual(issues.rank(ISSUE), {'score': 0.5, 'source': 'priority'})
+        self.assertEqual(issues.rank(dict(ISSUE, priority=None)), {'score': 1.0, 'source': 'none'})
 
 
 if __name__ == '__main__':

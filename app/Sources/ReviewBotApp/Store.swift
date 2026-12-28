@@ -74,7 +74,7 @@ final class BotStore {
         }
     }
 
-    /// 나에게 할당된 열린 이슈, 긴급한 것부터. 정렬 점수는 봇이 정한다 (Jev → Priority 필드).
+    /// 나에게 할당된 열린 이슈, 긴급한 것부터. 정렬 점수는 봇이 정한다 (Priority 필드).
     var assignedIssues: [AssignedIssue] {
         (status?.issues ?? []).sorted(by: AssignedIssue.urgentFirst)
     }
@@ -799,8 +799,9 @@ final class BotStore {
     }
 
     /// 봇이 쉬고 있으면 바로 돌고, 다른 PR 을 보는 중이면 대기열에 들어간다.
-    func review(_ repo: String, _ number: Int) async {
-        await runDetached(["review", "\(repo)#\(number)"], label: "재리뷰")
+    func review(_ repo: String, _ number: Int, reuseEvidence: Bool = false) async {
+        let options = reuseEvidence ? ["--rejudge"] : []
+        await runDetached(["review", "\(repo)#\(number)"] + options, label: "재리뷰")
     }
 
     enum Health { case running, paused, idle, problem }

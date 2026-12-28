@@ -112,10 +112,8 @@ DEFAULTS = {
             # 동시에 띄울 검증자 수. 지적이 많아도 여기서 묶인다.
             "workers": 4,
         },
-        # 경로에 이 조각이 들어가면 리뷰에서 제외 (lock 파일, 스냅샷 등)
-        # 이 목록이 그 저장소의 생성물과 맞는지 확인하라. c2 에서 재 보니 기본
-        # 목록이 걷어낸 파일이 0% 였다 — poetry 가 아니라 uv 를 쓰는데 `uv.lock`
-        # 이 없었다. 안 맞는 목록은 있으나 마나이면서 있는 것처럼 보인다.
+        # 경로에 이 조각이 들어가면 리뷰에서 제외한다. 잠금 파일 항목은 이전 설정과
+        # 호환되도록 보존하며, 의존성 변경 검증을 위해 리뷰 경로에서 포함한다.
         "excludeGlobs": ["package-lock.json", "yarn.lock", "pnpm-lock.yaml",
                          "poetry.lock", "uv.lock", "Cargo.lock", "composer.lock",
                          "Gemfile.lock", "go.sum", "__snapshots__/", "dist/",

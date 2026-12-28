@@ -1,3 +1,4 @@
+import Charts
 import SwiftUI
 
 // MARK: - 리뷰 한 건
@@ -6,6 +7,8 @@ struct RunDetailView: View {
     @Environment(BotStore.self) private var store
     let run: RunRecord
     @State private var draft: String?
+    @State private var people: ReviewPeople?
+    @State private var showDetails = false
 
     var body: some View {
         ScrollView {
@@ -15,19 +18,47 @@ struct RunDetailView: View {
                 if run.failed { failureBox }
                 if run.movedOn { movedOnBox }
                 if run.partial { partialBox }
-                if let decision = run.decision { decisionBox(decision) }
-                else if let reason = run.reason, !reason.isEmpty { verdictBox(reason) }
-                if let summary = run.summary, !summary.isEmpty {
-                    section("리뷰어 요약") { Markdown(text: summary) }
+                if let event = run.event, DraftPayload.events.contains(event) {
+                    Picker("리뷰 보기", selection: $showDetails) {
+                        Text("검토 보고서").tag(false)
+                        Text("실행 상세").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+
+                    if !showDetails {
+                        ReviewReportView(reportEvent: event, rationale: run.decision?.summary ?? run.reason,
+                                         decision: run.decision, report: run.report, reviewBody: run.reviewBody ?? draft,
+                                         recordedVerification: run.runtime?.verification,
+                                         repository: run.repo, revision: run.sha)
+                    }
                 }
-                if let draft { section("초안") { Markdown(text: draft) } }
-                meta
+                if showDetails || !DraftPayload.events.contains(run.event ?? "") {
+                    if let decision = run.decision { decisionBox(decision) }
+                    else if let reason = run.reason, !reason.isEmpty { verdictBox(reason) }
+                    if let summary = run.summary, !summary.isEmpty {
+                        section("리뷰어 요약") { Markdown(text: summary) }
+                    }
+                    if let draft { section("초안") { Markdown(text: draft) } }
+                    meta
+                }
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .defaultScrollAnchor(.top)
-        .task(id: run.id) { draft = loadDraft() }
+        .task(id: run.id) {
+            draft = loadDraft()
+            showDetails = false
+            people = nil
+            guard let repo = run.repo, let number = run.number, let account = run.account,
+                  run.author == nil || (run.requestedBy == nil && run.requestedAt != nil) else { return }
+            var args = [BotPaths.executable.path, "review-people", "\(repo)#\(number)", account]
+            if let at = run.requestedAt { args += ["--requested-at", at] }
+            let result = await Shell.run(args, cwd: BotPaths.root.path)
+            guard !Task.isCancelled else { return }
+            people = try? JSONDecoder().decode(ReviewPeople.self, from: Data(result.output.utf8))
+        }
     }
 
     private var head: some View {
@@ -54,6 +85,11 @@ struct RunDetailView: View {
             if let t = run.title, !t.isEmpty {
                 Text(t).f(.callout).foregroundStyle(.secondary)
             }
+            HStack(spacing: 12) {
+                Label("작성자 · \(run.author ?? people?.author ?? "확인 안 됨")", systemImage: "person")
+                Label("요청자 · \(run.requestedBy ?? people?.requestedBy ?? "확인 안 됨")", systemImage: "person.badge.plus")
+            }
+            .f(.caption).foregroundStyle(.secondary)
             HStack(spacing: 12) {
                 stat("인라인", "\(run.inline ?? 0)")
                 stat("본문", "\(run.demoted ?? 0)")
@@ -165,6 +201,221 @@ struct RunDetailView: View {
         guard let path = run.draft,
               let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
         return text
+    }
+}
+
+private struct ReviewReportView: View {
+    let reportEvent: String
+    let rationale: String?
+    let decision: DecisionRecord?
+    let report: DraftReviewReport?
+    let reviewBody: String?
+    var recordedVerification: String?
+    var repository: String?
+    var revision: String?
+    var openInline: ((String) -> Bool)?
+
+    private var verification: String? {
+        guard let body = reviewBody,
+              let start = body.range(of: "\n### 검증 범위\n") else { return nil }
+        let section = body[start.upperBound...].components(separatedBy: "\n### ").first ?? ""
+        let trimmed = section.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    @ViewBuilder var body: some View {
+        labeled("왜 \(eventLabel(reportEvent))인가") {
+            Text(rationale ?? "저장된 판정 근거가 없습니다.")
+                .f(.callout)
+                .textSelection(.enabled)
+        }
+        if let report = report {
+            if let change = report.change {
+                labeled("변경 내용") { Text(change).textSelection(.enabled) }
+            }
+            if let intent = report.intent {
+                labeled("작성자 의도") { Text(intent).textSelection(.enabled) }
+            }
+        }
+        if let judgments = report?.judgments, !judgments.isEmpty {
+            labeled("판정을 좌우한 근거") {
+                ForEach(Array(judgments.enumerated()), id: \.offset) { _, judgment in
+                    judgmentCard(judgment)
+                }
+            }
+        }
+        let reasons = (decision?.reasons ?? []).filter { $0.message != rationale }
+        if !reasons.isEmpty {
+            labeled("판정에 반영된 조건") {
+                ForEach(reasons) { reason in
+                    Label(reason.message, systemImage: "info.circle").textSelection(.enabled)
+                }
+            }
+        }
+        if decision?.judgeEvent == reportEvent, let report = report {
+            if reportEvent == "COMMENT" {
+                if let reason = report.whyNotApprove {
+                    labeled("승인 보류 근거") { Text(reason).textSelection(.enabled) }
+                }
+                if let reason = report.whyNotRequestChanges {
+                    labeled("코멘트로 남긴 이유") { Text(reason).textSelection(.enabled) }
+                }
+            }
+            if let nextCheck = report.nextCheck {
+                labeled("다음 판단에 필요한 것") { Text(nextCheck).textSelection(.enabled) }
+            }
+        }
+        if let flow = report?.flow {
+            labeled("관련 동작 흐름") {
+                ReviewFlowDiagram(flow: flow)
+            }
+        }
+        if let verification = verification ?? recordedVerification {
+            let rows = verification.components(separatedBy: "\n").compactMap { line -> (String, String)? in
+                guard line.hasPrefix("- "), let separator = line.range(of: ": **"),
+                      line.hasSuffix("**") else { return nil }
+                return (String(line.dropFirst(2)[..<separator.lowerBound]),
+                        String(line[separator.upperBound...].dropLast(2)))
+            }
+            if !rows.isEmpty {
+                labeled("검증 결과") {
+                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
+                        GridRow {
+                            Text("확인 항목").fontWeight(.semibold)
+                            Text("결과").fontWeight(.semibold)
+                        }
+                        Divider()
+                        ForEach(Array(rows.prefix(6).enumerated()), id: \.offset) { _, row in
+                            GridRow(alignment: .top) {
+                                Markdown(text: row.0)
+                                Markdown(text: row.1)
+                            }
+                        }
+                    }
+                }
+            }
+            DisclosureGroup("검증 세부 내역") { Markdown(text: verification) }
+        }
+        if let timing = report?.timing {
+            labeled("실행 시간 비교") {
+                Chart(Array(timing.points.enumerated()), id: \.offset) { _, point in
+                    BarMark(x: .value("시간(초)", point.seconds), y: .value("확인 항목", point.name))
+                        .accessibilityLabel(point.name)
+                        .accessibilityValue("\(point.seconds)초")
+                }
+                .chartXAxisLabel("초")
+                .frame(height: CGFloat(timing.points.count * 32 + 60))
+                Text(timing.context).f(.callout).textSelection(.enabled)
+            }
+        }
+    }
+
+    private func judgmentCard(_ judgment: DraftReviewReport.Judgment) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(judgment.category).f(.caption, .semibold).foregroundStyle(.secondary)
+            Text(judgment.title).f(.callout, .semibold).textSelection(.enabled)
+            if let path = judgment.path, let repository, let revision {
+                let location = judgment.line.map { "\(path):\($0)" } ?? path
+                if let url = sourceURL(repository: repository, revision: revision, path: path, line: judgment.line) {
+                    Button {
+                        if openInline?(location) != true { NSWorkspace.shared.open(url) }
+                    } label: {
+                        Label(location, systemImage: "doc.text.magnifyingglass")
+                    }
+                    .buttonStyle(.link)
+                }
+            }
+            labeled("관찰한 근거") { Text(judgment.observation).textSelection(.enabled) }
+            labeled("판정에 미친 영향") { Text(judgment.impact).textSelection(.enabled) }
+            if let resolution = judgment.resolution {
+                labeled("판정을 다시 검토할 조건") { Text(resolution).textSelection(.enabled) }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func sourceURL(repository: String, revision: String, path: String, line: Int?) -> URL? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "github.com"
+        components.path = "/\(repository)/blob/\(revision)/\(path)"
+        components.fragment = line.map { "L\($0)" }
+        return components.url
+    }
+
+    private func labeled(_ title: String, @ViewBuilder content: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title).f(.caption, .semibold).foregroundStyle(.secondary)
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct ReviewFlowDiagram: View {
+    let flow: DraftReviewReport.Flow
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            node(flow.start, emphasized: true)
+            ForEach(Array((flow.steps ?? []).enumerated()), id: \.offset) { _, step in
+                Image(systemName: "arrow.down")
+                    .frame(width: 28, height: 24)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                node(step)
+            }
+            ForEach(Array(flow.branches.enumerated()), id: \.offset) { index, branch in
+                HStack(alignment: .top, spacing: 6) {
+                    GeometryReader { geometry in
+                        let midY = min(18, geometry.size.height / 2)
+                        Path { path in
+                            path.move(to: CGPoint(x: 14, y: 0))
+                            path.addLine(to: CGPoint(x: 14, y: index == flow.branches.count - 1 ? midY : geometry.size.height))
+                            path.move(to: CGPoint(x: 14, y: midY))
+                            path.addLine(to: CGPoint(x: 31, y: midY))
+                            path.move(to: CGPoint(x: 27, y: midY - 4))
+                            path.addLine(to: CGPoint(x: 31, y: midY))
+                            path.addLine(to: CGPoint(x: 27, y: midY + 4))
+                        }
+                        .stroke(.secondary, lineWidth: 1)
+                    }
+                    .frame(width: 32)
+                    .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(branch.label)
+                            .f(.caption, .medium)
+                            .foregroundStyle(.secondary)
+                        node(branch.result)
+                    }
+                    .padding(.vertical, 6)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(flow.mermaid, forType: .string)
+            } label: {
+                Label("Mermaid 코드 복사", systemImage: "doc.on.doc")
+            }
+            .buttonStyle(.link)
+            .padding(.top, 8)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 8))
+        .textSelection(.enabled)
+    }
+
+    private func node(_ title: String, emphasized: Bool = false) -> some View {
+        Text(title)
+            .f(.callout, emphasized ? .semibold : .regular)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(emphasized ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.1),
+                        in: RoundedRectangle(cornerRadius: 6))
     }
 }
 
@@ -512,61 +763,47 @@ struct DraftDetailView: View {
     let draft: DraftPayload
     @State private var confirming = false
 
+    private enum Page: Hashable { case report, preview }
+    @State private var page: Page = .report
+    @State private var previewAnchor: String?
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
                 head
-                actions
-                if let out = commandOutput { outputBox(out) }
-                if let reason = draft.reason, !reason.isEmpty {
-                    labeled("판정") {
-                        Text(reason).f(.callout).textSelection(.enabled)
-                    }
+                Picker("초안 보기", selection: $page) {
+                    Text("검토 보고서").tag(Page.report)
+                    Text("게시 미리보기").tag(Page.preview)
                 }
-                if let body = draft.body, !body.isEmpty {
-                    labeled("올라갈 요약 본문") {
-                        Markdown(text: body)
-                            .padding(12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(.quaternary.opacity(0.3),
-                                        in: RoundedRectangle(cornerRadius: 8))
-                    }
-                }
-                if let comments = draft.comments, !comments.isEmpty {
-                    labeled("인라인 \(comments.count)건") {
-                        VStack(alignment: .leading, spacing: 10) {
-                            ForEach(comments) { c in
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text("\(c.path):\(c.line.map(String.init) ?? "?")")
-                                        .f(.caption, mono: true).foregroundStyle(.secondary)
-                                    if let hunk = c.hunk, !hunk.isEmpty {
-                                        DiffHunkView(lines: hunk, focus: c.line)
-                                    }
-                                    Markdown(text: c.body)
-                                }
-                                .padding(10)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(.quaternary.opacity(0.3),
-                                            in: RoundedRectangle(cornerRadius: 8))
-                            }
-                        }
-                    }
-                }
-                if let dropped = draft.dropped, !dropped.isEmpty {
-                    labeled("판정이 버린 지적 \(dropped.count)건") {
-                        VStack(alignment: .leading, spacing: 3) {
-                            ForEach(dropped) { d in
-                                Text("· [\(d.severity ?? "?")] \(d.title ?? "")")
-                                    .f(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
             }
             .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            Divider()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if page == .report { reviewReport }
+                        else { publishPreview }
+                    }
+                    .padding(20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .defaultScrollAnchor(.top)
+                .onChange(of: previewAnchor) { _, anchor in
+                    if let anchor { proxy.scrollTo(anchor, anchor: .top) }
+                }
+                .onChange(of: page) { _, selected in
+                    if selected == .report { previewAnchor = nil }
+                }
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                if let out = commandOutput { outputBox(out) }
+                actions
+            }
+            .padding(12)
         }
-        .defaultScrollAnchor(.top)
         .confirmationDialog(publishQuestion, isPresented: $confirming) {
             Button(publishLabel, role: .destructive) { store.publish(draft) }
             Button("취소", role: .cancel) {}
@@ -577,11 +814,83 @@ struct DraftDetailView: View {
         .confirmationDialog("게시 실패 — 새 커밋이 올라왔습니다", isPresented: staleAsked) {
             Button("새 커밋으로 다시 리뷰") {
                 store.stalePublishes.remove(publishKey)
-                Task { await store.review(draft.repo, draft.number) }
+                Task { await store.review(draft.repo, draft.number, reuseEvidence: true) }
             }
             Button("나중에", role: .cancel) { store.stalePublishes.remove(publishKey) }
         } message: {
             Text("초안을 만든 뒤 \(draft.repo)#\(String(draft.number)) 에 새 커밋이 올라와 인라인 좌표가 어긋날 수 있어 게시하지 않았습니다.\n\n새 커밋 기준으로 다시 리뷰해 초안을 맞출까요? 게시 방식을 바꿔 두었다면 그 방식으로 방향을 정한 채 다시 리뷰합니다.")
+        }
+    }
+
+    private var originalDecision: DecisionRecord? {
+        draft.overridden?.decision ?? draft.decision
+    }
+
+    private var reportEvent: String {
+        draft.overridden?.from ?? draft.effectiveEvent
+    }
+
+    @ViewBuilder private var reviewReport: some View {
+        ReviewReportView(
+            reportEvent: reportEvent,
+            rationale: draft.overridden?.reason ?? originalDecision?.summary ?? draft.reason,
+            decision: originalDecision, report: draft.report, reviewBody: draft.body,
+            repository: draft.repo, revision: draft.sha,
+            openInline: { location in
+                guard draft.comments?.contains(where: { $0.id == location }) == true else { return false }
+                previewAnchor = location
+                page = .preview
+                return true
+            }
+        )
+        if let comments = draft.comments, !comments.isEmpty {
+            labeled("관련 코드와 인라인 코멘트") {
+                ForEach(comments) { comment in
+                    Button {
+                        previewAnchor = comment.id
+                        page = .preview
+                    } label: {
+                        Label(comment.id, systemImage: "arrow.right")
+                    }
+                    .buttonStyle(.link)
+                }
+            }
+        }
+        if let dropped = draft.dropped, !dropped.isEmpty {
+            DisclosureGroup("초안에서 제외한 지적 \(dropped.count)건") {
+                ForEach(Array(dropped.enumerated()), id: \.offset) { _, finding in
+                    Text("· [\(finding.severity ?? "?")] \(finding.title ?? "")")
+                        .f(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var publishPreview: some View {
+        if let body = draft.body, !body.isEmpty {
+            labeled("올라갈 요약 본문") {
+                Markdown(text: body)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        if let comments = draft.comments, !comments.isEmpty {
+            labeled("인라인 \(comments.count)건") {
+                ForEach(comments) { comment in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(comment.id).f(.caption, mono: true).foregroundStyle(.secondary)
+                        if let hunk = comment.hunk, !hunk.isEmpty {
+                            DiffHunkView(lines: hunk, focus: comment.line)
+                        }
+                        Markdown(text: comment.body)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 8))
+                    .id(comment.id)
+                }
+            }
         }
     }
 
@@ -721,13 +1030,13 @@ struct DraftDetailView: View {
             } label: { Label("PR 열기", systemImage: "arrow.up.forward.square") }
 
             Button {
-                Task { await store.review(draft.repo, draft.number) }
+                Task { await store.review(draft.repo, draft.number, reuseEvidence: true) }
             } label: { Label(store.health == .running ? "다시 리뷰 예약" : "다시 리뷰", systemImage: "arrow.clockwise") }
                 // 봇이 다른 PR 을 보는 중이어도 요청할 수 있다 — 대기열에 들어간다.
                 .disabled(store.draftLocked(draft.repo, draft.number))
                 .help(draft.overridden != nil
                       ? "바꿔 둔 게시 방식(\(eventLabel(draft.event ?? "COMMENT")))으로 방향을 정한 채 다시 리뷰합니다"
-                      : (store.health == .running ? "봇이 다른 PR 을 보는 중입니다 — 대기열에 넣고, 하던 리뷰가 끝나면 이어서 봅니다" : ""))
+                      : "같은 변경이면 완료된 검토와 통과 결과를 재사용하고, 실패하거나 남은 검증을 다시 확인합니다")
             QueueBadge(repo: draft.repo, number: draft.number)
 
             // 읽어 보니 봇의 판정과 다르게 올리고 싶을 때 — 승인·코멘트·변경 요청 중

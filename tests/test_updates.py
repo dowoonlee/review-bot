@@ -14,7 +14,7 @@ import unittest
 from unittest import mock
 import zipfile
 
-from lib import paths, store, updates, github, checkpoints, drafts, insights, selection, issues
+from lib import paths, store, updates, github, checkpoints, drafts, insights, selection
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -298,8 +298,7 @@ class UpdateTests(unittest.TestCase):
                 mock.patch.object(github, 'assigned_issues', return_value=([], [])), \
                 mock.patch.object(drafts, 'reconcile', return_value=[]), \
                 mock.patch.object(checkpoints, 'watching', return_value=[]), \
-                mock.patch.object(insights, 'refresh'), mock.patch.object(selection, 'refresh'), \
-                mock.patch.object(issues, 'refresh'):
+                mock.patch.object(insights, 'refresh'), mock.patch.object(selection, 'refresh'):
             tick({'repos': {'o/r': {'account': 'me'}}, 'limits': {'maxPerTick': 5}, 'notify': {'enabled': False}})
         self.assertEqual(seen, [1])
 

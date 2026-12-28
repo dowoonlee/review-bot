@@ -109,6 +109,9 @@ def _log(msg):
 
 
 def _skip_file(name, review_cfg):
+    from lib import dependencies
+    if dependencies.is_lock(name):
+        return False  # A locked dependency update is a product change.
     for g in review_cfg.get("excludeGlobs") or []:
         if g in name:
             return True
@@ -407,9 +410,18 @@ def _summary_body(payload, inline, demoted, verdict=None, note=None):
             parts.append("- %s %s: **%s**" % (source, test["name"], label))
             if test.get('id') in scoped:
                 parts.append("  - 변경 동작을 직접 확인한 검사: " + ", ".join(scoped[test['id']]))
+            scan = test.get('vulnerabilityScan') or {}
+            if scan.get('status') in ('passed', 'failed') and 'baseCount' in scan:
+                parts.append("  - 동일 DB High/Critical: base %d → head %d, 제거 %d, 신규·등급 상승 %d (%s)" % (
+                    scan['baseCount'], scan['headCount'], scan['removedCount'], scan['introducedCount'], scan.get('platform') or '?'))
+                for target in scan.get('targets', {}).get('cves', []):
+                    if not target['base'] and not target['head']:
+                        parts.append("  - %s: base/head 모두 미검출, 제거 효과 미재현" % target['id'])
+            elif scan.get('status') == 'incomplete':
+                parts.append("  - 취약점 비교 미완료: " + _one_line(scan.get('reason') or '', 160))
             # 실행 명령·범위 근거·필수 케이스 전체 목록은 싣지 않는다 (한 줄이 11만 자가 된 적이 있다).
             # 필수 케이스는 개수와, 통과하지 못한 것만 보인다.
-            required = test.get('requiredCases') or []
+            required = sorted(runtime.required_case_ids(test)) if test.get('requiredCases') else []
             if required:
                 status = {case.get('id'): case.get('status') for case in test.get('cases') or []}
                 bad = [case for case in required if status.get(case) != 'passed']
@@ -485,6 +497,19 @@ def _summary_body(payload, inline, demoted, verdict=None, note=None):
         parts.append("- ⚠️ %s — 이 관점은 리뷰에서 빠져 있습니다." % e.split(":")[0])
 
     return "\n".join(parts)
+
+
+def _drop_superseded_draft(repo, number):
+    """직접 게시가 끝났으면 같은 PR 의 예전 초안을 대기 목록에서 뺀다.
+
+    실패한 실행이 초안(COMMENT)을 남긴 뒤 다음 실행이 곧바로 게시하면, 예전 초안이
+    그대로 남아 앱이 이미 끝난 실패를 계속 보여 준다 (co#13535 — claude 실행 실패
+    초안이 변경 요청 게시 뒤에도 남았다). .md 는 _publish 와 같이 남긴다.
+    """
+    try:
+        os.remove(store.draft_payload_path(repo, number))
+    except OSError:
+        pass
 
 
 def _verify_posted(repo, number, result, account=None, login=None):
@@ -777,6 +802,14 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
     except OSError as e:
         _log("  리뷰 요청 기록 실패: %s" % e)
     identity = checkpoints.identity(meta, cfg, me)
+    if force:
+        prior = checkpoints.review_context(checkpoints.load(repo, number), identity)
+        draft = drafts_mod.read_pending(repo, number)
+        if draft.get('account') == me and draft.get('sha') and draft.get('reason'):
+            prior = dict(prior or {}, draftHead=draft['sha'], draftEvent=draft.get('event'),
+                         draftReason=draft['reason'][:1200])
+        if prior:
+            meta['_previous_review'] = prior
     cached = checkpoints.load(repo, number, identity) if (rejudge or pr.get('_rejudge')) else None
     if pr.get('_rejudge') and not cached:
         checkpoints.stop(repo, number)
@@ -827,7 +860,13 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
     # 봇 코드가 바뀌어 이전 실행 결과를 못 쓰더라도, 이 PR 이 증명해야 할 필수 검증은
     # 그대로다. 그것까지 버리면 새 계획이 범위를 줄여도 아무도 모른 채 승인된다.
     obligations = saved_runtime if reuse_runtime else checkpoints.obligations(repo, number, identity)
-    execution_ready = bool(saved_runtime) and not runtime.approval_block(saved_runtime)
+    retry_failed = rejudge and any(t.get('status') == 'failed'
+                                   for t in (saved_runtime or {}).get('tests', []))
+    if retry_failed:
+        obligations = dict(saved_runtime, tests=[
+            t for t in saved_runtime['tests']
+            if t.get('status') != 'failed' or validation.failure_kind(t) != 'test'])
+    execution_ready = bool(saved_runtime) and not runtime.approval_block(saved_runtime) and not retry_failed
     needs_execution = not execution_ready and (not cached or rejudge or not reuse_runtime)
     result['cache'] = {'review': False, 'runtime': execution_ready, 'decision': False}
     runtime_ran = False
@@ -848,6 +887,7 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
             requester = gh.review_requester(repo, number, me, account=acct)
         except gh.GhError:
             requester = None
+    result.update(author=(meta.get("author") or {}).get("login") or None, requestedBy=requester)
     store.set_current({
         "repo": repo, "number": number, "title": result.get("title") or meta.get("title") or "",
         "author": (meta.get("author") or {}).get("login") or "",
@@ -1191,6 +1231,9 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
     if intent:
         override = _carry_intent(intent, verdict, result)
     body = _summary_body(payload, inline, demoted, verdict, note=pcfg.get("note"))
+    result["report"] = reviewer.final_review_report(
+        verdict.get("report"), candidates, inline + demoted,
+        (payload.get("runtime") or {}).get("tests") or [])
     comments = [{"path": f["path"], "line": f["line"], "side": "RIGHT",
                  "body": _comment_body(f)} for f in inline]
     patches = {f.get("filename"): f.get("patch") for f in files}
@@ -1199,7 +1242,19 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
     # 나간다는 것을 게시 확인 창에서 한 번 더 보게 한다. "변경 요청만 게시" 모드에서는
     # 변경 요청이 아닌 판정(승인·코멘트)도 초안으로 남긴다.
     mode = _current_post_mode(cfg)
-    if mode == "draft" or intent or (mode == "changes" and verdict["event"] != "REQUEST_CHANGES"):
+    as_draft = mode == "draft" or intent or (mode == "changes" and verdict["event"] != "REQUEST_CHANGES")
+    if not as_draft:
+        # 내 PENDING 리뷰가 남아 있으면 무엇을 보내도 422 다. 요약 코멘트로 내려가면
+        # 판정이 PR 에 반영되지 않은 채 "게시함" 으로 기록되므로, 초안으로 남기고 알린다.
+        try:
+            blocker = gh.pending_review(repo, number, account=acct)
+        except gh.GhError:
+            blocker = None
+        if blocker:
+            as_draft = True
+            result["publishBlocked"] = _announce_pending_review(
+                repo, number, cfg, blocker.get("html_url"), "초안으로 남깁니다")
+    if as_draft:
         path = store.draft_path(repo, number)
         with open(path, "w", encoding="utf-8") as fp:
             fp.write("<!-- event: %s -->\n" % verdict["event"])
@@ -1226,6 +1281,7 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                 "repo": repo, "number": number, "title": result.get("title") or "",
                 "sha": sha, "baseSha": meta.get("baseRefOid"), "account": me, "event": verdict["event"],
                 "reason": result["reason"], "decision": result["decision"], "body": body,
+                "report": result["report"],
                 "comments": [dict(c, hunk=gh.hunk_around(patches.get(c["path"]), c["line"]))
                              for c in comments],
                 "inline": len(inline), "demoted": len(demoted),
@@ -1282,8 +1338,11 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
         result["posted"] = True
         snapshot.update(posted=True, event=verdict["event"])
         checkpoints.save(repo, number, snapshot)
+        _drop_superseded_draft(repo, number)
         _verify_posted(repo, number, result, acct, me)
         return result
+    except gh.PendingReviewError:
+        raise      # 이벤트를 낮춰도 풀리지 않는다 — 요약 코멘트로 내려가지 않는다
     except gh.GhError as e:
         first = str(e)[:200]
         _log("  %s 게시 실패: %s" % (verdict["event"], first[:120]))
@@ -1300,6 +1359,7 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
             result["reason"] = result["decision"]["summary"]
             snapshot.update(posted=True, event="COMMENT")
             checkpoints.save(repo, number, snapshot)
+            _drop_superseded_draft(repo, number)
             _verify_posted(repo, number, result, acct, me)
             return result
         except gh.GhError as e:
@@ -1315,7 +1375,23 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
     result["reason"] = result["decision"]["summary"]
     snapshot.update(posted=True, event="COMMENT")
     checkpoints.save(repo, number, snapshot)
+    _drop_superseded_draft(repo, number)
     return result
+
+
+def _announce_pending_review(repo, number, cfg, url, outcome, detail=None):
+    """내 PENDING 리뷰 때문에 게시하지 못했음을 로그와 알림으로 남기고 그 사유를 돌려준다."""
+    reason = detail or (
+        "이 PR 에 내 계정의 제출하지 않은(PENDING) 리뷰가 남아 있어 새 리뷰를 등록할 수 "
+        "없습니다. GitHub 에서 그 리뷰를 제출하거나 지운 뒤 다시 게시하세요: %s" % (url or "-"))
+    _log("  게시 보류 — %s" % reason)
+    _log("  %s" % outcome)
+    ncfg = cfg.get("notify") or {}
+    notify.send("review-bot · 게시 보류",
+                "%s#%s — 제출하지 않은 내 리뷰(PENDING)가 남아 있습니다. %s"
+                % (repo, number, outcome),
+                sound=ncfg.get("sound"), enabled=ncfg.get("enabled", True))
+    return reason
 
 
 # 초안 이후 head/base 가 바뀌어 게시를 거절했다. argparse 사용 오류(2)와 겹치지
@@ -1392,6 +1468,9 @@ def _publish(repo, number, cfg, preview=False):
 
     result = {"repo": repo, "number": number, "title": d.get("title") or "",
               "account": me, "sha": head, "event": event, "published": True,
+              "author": d.get("author") or None, "requestedBy": d.get("requestedBy"),
+              "requestedAt": d.get("requestedAt"), "report": d.get("report") or {},
+              "reviewBody": body,
               "inline": len(comments), "demoted": d.get("demoted") or 0,
               "dropped": len(d.get("dropped") or []), "cost_usd": 0.0,
               "reason": decision.get("summary") or "", "decision": decision}
@@ -1399,6 +1478,14 @@ def _publish(repo, number, cfg, preview=False):
     try:
         gh.post_review(repo, number, head, body, comments, event=event, account=acct)
         result["posted"] = True
+    except gh.PendingReviewError as e:
+        # 이벤트를 낮춰도 풀리지 않는다. 요약 코멘트로 내려가면 판정이 PR 에 반영되지
+        # 않은 채 초안만 사라지므로, 초안을 그대로 두고 실패로 남긴다.
+        reason = _announce_pending_review(repo, number, cfg, None, "초안은 그대로 둡니다",
+                                          detail=str(e))
+        store.log_run({"repo": repo, "number": number, "title": d.get("title") or "",
+                       "sha": head, "pendingReview": True, "error": "게시 실패 — " + reason})
+        return 1
     except gh.GhError as e:
         first = str(e)[:200]
         _log("  %s 게시 실패: %s" % (event, first[:120]))
@@ -1910,7 +1997,7 @@ def _tick(cfg):
 
     # 계정마다 따로 조회한다. 리뷰 요청은 @me 기준이라 계정이 다르면 목록이 다르다.
     targets, total = [], 0
-    insight_targets, issue_targets = [], []
+    insight_targets = []
     for acct, repos in _accounts(cfg).items():
         try:
             me = gh.whoami(acct)
@@ -1944,11 +2031,6 @@ def _tick(cfg):
                 insight_targets.extend((acct, p, "outgoing") for p in outgoing if p["repo"] in repos)
             except (gh.GhError, OSError, ValueError) as e:
                 _log("리뷰 답변 확인 실패 (%s): %s" % (acct or "전역 gh", e))
-        try:
-            assigned, _warnings = gh.assigned_issues(account=acct)
-            issue_targets.extend((acct, i) for i in assigned)
-        except gh.GhError as e:
-            _log("담당 이슈 조회 실패 (%s): %s" % (acct or "전역 gh", e))
     try:
         insights.refresh(insight_targets, cfg, _log)
     except Exception:
@@ -1957,10 +2039,6 @@ def _tick(cfg):
         selection.refresh(insight_targets, cfg, _log)
     except Exception:
         _log("Jev 분류 실패 — 기존 리뷰를 계속합니다")
-    try:
-        issues_mod.refresh(issue_targets, cfg, _log)
-    except Exception:
-        _log("Jev 이슈 분류 실패 — 기존 리뷰를 계속합니다")
     by_pr = {(p['repo'], p['number']): p for p in targets}
     for pending in checkpoints.watching(cfg):
         by_pr[(pending['repo'], pending['number'])] = pending
@@ -2470,7 +2548,7 @@ def status_payload(cfg, skip_details=False):
     selection_cache = selection.load()
     selection_settings = selection.registration()
     outgoing, outgoing_errors, outgoing_failed_accounts = [], [], []
-    assigned, issue_errors, issue_cache = [], [], issues_mod.load()
+    assigned, issue_errors = [], []
     for acct, repos in groups.items():
         info = {"account": acct, "repos": sorted(repos), "tokenOwner": None, "ok": False}
         try:
@@ -2550,9 +2628,7 @@ def status_payload(cfg, skip_details=False):
         p["insight"]["selection"] = selection.view(selection_cache, selection_settings, p.get("account"), p, "outgoing", cfg)
     assigned = list({(i["account"], i["repo"], i["number"]): i for i in assigned}.values())
     for i in assigned:
-        i["watched"] = issues_mod.watched(cfg, i)
-        i["jev"] = issues_mod.view(issue_cache, selection_settings, i.get("account"), i, cfg)
-        i["rank"] = issues_mod.rank(i, i["jev"])
+        i["rank"] = issues_mod.rank(i)
     visible_tasks = {home_tasks.identity(p["repo"], p["number"], p.get("account"), direction)
                      for direction, rows in (("incoming", pending), ("outgoing", outgoing)) for p in rows}
     try:
@@ -3070,6 +3146,18 @@ def cmd_account(args, cfg):
     return 1
 
 
+def cmd_review_people(args, cfg):
+    repo, number = _parse_target(args.target)
+    entry = cfg_mod.repo_entry(cfg, repo) or {}
+    history = gh.review_history(repo, number, args.reviewer,
+                                account=entry.get("account") or cfg.get("account"))
+    requester = next((request["by"] for request in history["requests"]
+                      if args.requested_at and request["at"] == args.requested_at), None)
+    print(json.dumps({"author": history["author"] or None, "requestedBy": requester or None},
+                     ensure_ascii=False))
+    return 0
+
+
 def cmd_runs(args, cfg):
     if not os.path.exists(store.LOG):
         print("이력 없음")
@@ -3356,6 +3444,11 @@ def main():
                     help="PR 별 추가 조회(요청자·연결된 이슈)를 건너뛴다")
     st.set_defaults(fn=cmd_status)
     ru = sub.add_parser("runs"); ru.add_argument("-n", "--limit", type=int, default=20)
+    people = sub.add_parser("review-people", help="이력의 PR 작성자와 당시 리뷰 요청자 조회")
+    people.add_argument("target")
+    people.add_argument("reviewer")
+    people.add_argument("--requested-at")
+    people.set_defaults(fn=cmd_review_people)
     ru.set_defaults(fn=cmd_runs)
     st = sub.add_parser("setup", help="처음 한 번 — 번들 리뷰어 설치와 launchd 등록")
     st.add_argument("--force", action="store_true", help="이미 있는 리뷰어 정의도 덮어쓴다")

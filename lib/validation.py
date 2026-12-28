@@ -96,18 +96,40 @@ def without_incidentals(text):
     return re.sub(r'\S*\.\.\.\S*', '<elided>', text)
 
 
+def _unicode_case_alias(identity):
+    """Pytest escapes non-ASCII parameter IDs in JUnit; keep exact IDs as primary keys."""
+    if '[' not in identity or not identity.endswith(']'):
+        return identity
+    prefix, parameters = identity.split('[', 1)
+    def decode(match):
+        value = int(next(group for group in match.groups() if group), 16)
+        if value < 128 or value > 0x10ffff or 0xd800 <= value <= 0xdfff:
+            return match[0]
+        return chr(value)
+    return prefix + '[' + re.sub(r'(?<!\\)\\(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|x([0-9a-fA-F]{2}))', decode, parameters)
+
+
 def required_cases(test):
     """Case ids the test must pass: the planner's explicit scope, else every executed case."""
     cases = test.get('cases') or []
     requested = test.get('requiredCases')
     if not requested:
         return {case['id'] for case in cases if executed(case)}
-    lookup = {}
+    lookup, aliases = {}, {}
     for case in cases:
-        lookup.setdefault(case['id'], set()).add(case['id'])
-        if case.get('baseId'):
-            lookup.setdefault(case['baseId'], set()).add(case['id'])
-    return set().union(*(lookup.get(identity, {identity}) for identity in requested))
+        for identity in (case['id'], case.get('baseId')):
+            if not identity:
+                continue
+            lookup.setdefault(identity, set()).add(case['id'])
+            aliases.setdefault(_unicode_case_alias(identity), set()).add(case['id'])
+    return set().union(*(lookup.get(identity) or aliases.get(_unicode_case_alias(identity)) or {identity}
+                         for identity in requested))
+
+
+def browser_navigation_failed(result):
+    return result.get('status') == 'failed' and bool(re.search(
+        r'^app-navigation-failed:|^Error: app-navigation-failed:|^failure-url: chrome-error://chromewebdata/',
+        result.get('output') or '', re.M))
 
 
 def failure_kind(result, browser=False):
@@ -121,6 +143,8 @@ def failure_kind(result, browser=False):
     if 'harness:' in output and 'extension-browser' in result.get('covers', []):
         return 'infrastructure'
     if browser:
+        if browser_navigation_failed(result):
+            return 'plan'
         if re.search(r"browserType\.launch|" + BROWSER_MISSING, output):
             return 'infrastructure'
         if re.search(r'AssertionError', output):
@@ -143,6 +167,11 @@ def failure_kind(result, browser=False):
     if re.search(r'No test files found|No tests found|no tests ran|command not found|Failed to spawn', output, re.I):
         return 'plan'
     if re.search(r'heap out of memory|ENOTFOUND|EAI_AGAIN', output, re.I):
+        return 'infrastructure'
+    # 셸이 남기는 "line 1:  1054 Aborted  node …" 한 줄은 프로세스가 신호로 죽었다는 뜻이다.
+    # 출력을 파일로 돌린 명령은 V8 의 heap 메시지 없이 이 줄만 남긴다(co#13756: 4GB heap 의
+    # tsc 가 head·base 양쪽에서 abort). 케이스 실패 없이 죽은 명령은 제품을 판정하지 못했다.
+    if re.search(r'^(?:\S+: )?line \d+:\s+\d+ (?:Aborted|Killed)\b', output, re.M):
         return 'infrastructure'
     return 'test'
 

@@ -60,6 +60,18 @@ class ValidationContractTests(unittest.TestCase):
         self.assertEqual(validation.failure_kind({'status': 'failed', 'output': 'ConnectionError / TimeoutError',
                                                   'cases': [{'status': 'failed'}]}), 'test')
 
+    def test_a_command_killed_by_a_signal_is_an_infrastructure_failure(self):
+        # co#13756: tsc 출력을 파일로 돌린 명령이 OOM 으로 죽어 셸의 이 한 줄만 남겼다.
+        aborted = ('bash: line 1:  1054 Aborted                 node --max-old-space-size=4096 '
+                   'node_modules/typescript/bin/tsc --noEmit > /tmp/tsc-scope.log 2>&1\n')
+        self.assertEqual(validation.failure_kind({'status': 'failed', 'output': aborted}), 'infrastructure')
+        self.assertEqual(validation.failure_kind(
+            {'status': 'failed', 'output': 'sh: line 3:   77 Killed  pnpm exec vitest run'}), 'infrastructure')
+        self.assertEqual(validation.failure_kind(
+            {'status': 'failed', 'output': aborted, 'cases': [{'status': 'failed'}]}), 'test')
+        self.assertEqual(validation.failure_kind(
+            {'status': 'failed', 'output': 'AssertionError: request was Aborted by the client'}), 'test')
+
     def test_successful_command_survives_a_rewritten_plan(self):
         plan, _ = validation.preserve({'tests': [{'id': 'contract', 'name': 'contract', 'command': 'new command'}],
                                       'scenarios': []}, self.previous(status='passed'))

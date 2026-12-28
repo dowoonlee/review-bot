@@ -63,6 +63,25 @@ final class DraftEventTests: XCTestCase {
         XCTAssertEqual(eventLabel("PENDING"), "PENDING")
     }
 
+    func testFlowExportsExistingBranchesAndNewSequentialStepsAsMermaid() throws {
+        let draft = try decode([
+            "repo": "o/r", "number": 1,
+            "report": ["flow": [
+                "start": "PR \"이미지\"",
+                "branches": [["label": "성공 | 확인", "result": "다음 검사"]]
+            ]]
+        ])
+        var flow = try XCTUnwrap(draft.report?.flow)
+        XCTAssertEqual(flow.mermaid, """
+        flowchart TD
+            start["PR #34;이미지#34;"]
+            start -->|"성공 #124; 확인"| result0["다음 검사"]
+        """)
+        flow.steps = ["빌드"]
+        XCTAssertTrue(flow.mermaid.contains("start --> step0[\"빌드\"]"))
+        XCTAssertTrue(flow.mermaid.contains("step0 -->|"))
+    }
+
     private func decode(_ object: [String: Any]) throws -> DraftPayload {
         try JSONDecoder().decode(DraftPayload.self, from: JSONSerialization.data(withJSONObject: object))
     }
