@@ -60,9 +60,60 @@ class PostgresTests(unittest.TestCase):
             setup = next(a for a in seen if a[-1] == 'apply migrations')
             self.assertIn('DB_PORT=5432', setup)
             self.assertIn('DB_HOST=127.0.0.1', setup)
+            # co#13972: 고아 프로세스를 거둘 init 이 있어야 프로세스 트리 정리 테스트가 통과한다.
+            main = next(a for a in seen if a[:2] == ['docker', 'create'] and a[-2:] == ['sleep', 'infinity'])
+            self.assertIn('--init', main)
             removals = [a[-1] for a in seen if a[:2] == ['docker', 'rm']]
             self.assertEqual(removals, [c.name + '-postgres', c.name])
             self.assertNotIn(c.name + '-postgres', runtime._LIVE_CONTAINERS)
+
+    def provision_with_failing_database_setup(self, **options):
+        with tempfile.TemporaryDirectory() as tmp:
+            c = runtime.Container(tmp, {})
+            def command(args, *a, **kw):
+                if args[0] == 'git':
+                    Path(next(arg[9:] for arg in args if arg.startswith('--output='))).touch()
+                if args[-1] == 'apply migrations':
+                    raise runtime.ExecutionError("실행 실패: DB 준비\nNo module named 'core.language'")
+                return {'status': 'passed', 'exitCode': 0, 'output': ''}
+            with mock.patch.object(c, 'command', side_effect=command):
+                try:
+                    return runtime._provision(c, 'base', tmp, {}, PLAN, False, **options)
+                finally:
+                    c.close()
+                    runtime._LIVE_CONTAINERS.clear()
+
+    def test_database_setup_failure_stops_head_but_is_recorded_for_the_baseline(self):
+        with self.assertRaises(runtime.ExecutionError):
+            self.provision_with_failing_database_setup()
+        result = self.provision_with_failing_database_setup(database_required=False)
+        self.assertEqual(result['databaseSetup']['status'], 'failed')
+        self.assertIn('core.language', result['databaseSetup']['error'])
+
+    def test_baseline_still_runs_checks_that_need_no_database_when_base_migrations_fail(self):
+        # co#13972: base 의 alembic 이 PR 이 고치는 결함으로 죽어도 훅 계약 테스트의 기준선은 잡는다.
+        hooks = {'id': 'hooks', 'name': 'hooks', 'command': 'pytest hooks', 'status': 'failed', 'requires': [],
+                 'cases': [{'id': 'hooks::tree', 'status': 'failed', 'message': 'left a process running'}]}
+        current = {'id': 'db', 'name': 'db', 'command': 'alembic current', 'status': 'failed',
+                   'requires': ['postgres']}
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = {'directory': tmp, 'tests': [hooks, current], 'limitations': []}
+            ran = dict(hooks, exitCode=1, log='x', cases=[dict(hooks['cases'][0])])
+            with mock.patch.object(runtime, '_merge_base', return_value='b' * 40), \
+                    mock.patch.object(runtime, '_added_files', return_value=[]), \
+                    mock.patch.object(runtime, '_provision',
+                                      return_value={'databaseSetup': {'status': 'failed', 'error': 'x'}}) as provision, \
+                    mock.patch.object(runtime.Container, 'close'), \
+                    mock.patch.object(runtime, '_test', return_value=ran) as execute:
+                runtime._baseline({'headRefOid': 'h'}, PLAN, evidence, tmp, {}, None, lambda *_: None)
+            runtime._LIVE_CONTAINERS.clear()
+        self.assertFalse(provision.call_args.kwargs['database_required'])
+        self.assertEqual([c.args[1]['name'] for c in execute.call_args_list], ['hooks'])
+        self.assertEqual(evidence['baseline']['status'], 'complete')
+        self.assertEqual(hooks['status'], 'baseline')
+        self.assertEqual(current['status'], 'failed')
+        self.assertNotIn('baselineAttempted', current)
+        self.assertTrue(any('db' in note for note in evidence['notes']))
 
     def test_partial_db_creation_is_cleaned(self):
         with tempfile.TemporaryDirectory() as tmp:

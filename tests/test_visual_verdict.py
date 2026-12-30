@@ -412,6 +412,35 @@ class BrowserBaselineTests(unittest.TestCase):
         self.assertLess(script.index('const until'), script.index('await until(() => true'))
         self.assertIn('until(check, message', runtime.Path(reviewer.ROOT, 'prompts/runtime.md').read_text())
 
+    def test_captures_past_the_limit_are_skipped_and_later_assertions_still_run(self):
+        # co#12106: 13번째 capture 가 예외를 던져, 단언이 모두 통과한 화면 검증이 미완료가 됐다.
+        import shutil, subprocess
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node 없음')
+        body = ("for (let i = 0; i < 14; i++) await capture('state-' + i);\n"
+                "console.log('after-captures');")
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp, 'playwright.cjs')
+            stub.write_text(
+                "const shots = [];\n"
+                "const page = {setDefaultTimeout() {}, on() {}, url: () => 'http://app/', mainFrame: () => ({}),\n"
+                "  screenshot: async o => { shots.push(o.path); },\n"
+                "  locator: () => ({innerText: async () => ''})};\n"
+                "exports.chromium = {launch: async () => ({newContext: async () => ({newPage: async () => page}),\n"
+                "  close: async () => { console.log('saved:' + shots.length + ':' + shots[shots.length - 1]); }})};\n")
+            script = runtime._browser_script(body).replace(
+                "require('/opt/review-browser/node_modules/playwright')", 'require(%r)' % str(stub))
+            self.assertIn(str(stub), script)
+            Path(tmp, 'browser.cjs').write_text(script)
+            proc = subprocess.run([node, str(Path(tmp, 'browser.cjs'))], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('after-captures', proc.stdout)
+        self.assertIn('saved:12:/evidence/12-state-11.png', proc.stdout)
+        self.assertEqual([l for l in proc.stderr.splitlines() if l.startswith('screenshots-skipped:')],
+                         ['screenshots-skipped: state-12', 'screenshots-skipped: state-13'])
+        self.assertIn('screenshots-skipped', runtime._inspect.__code__.co_consts.__repr__())
+
     def test_base_run_keeps_going_past_assertions_about_what_the_pr_added(self):
         self.assertIn('const SOFT = true', runtime._browser_script('x', soft=True))
         self.assertIn('const SOFT = false', runtime._browser_script('x'))
