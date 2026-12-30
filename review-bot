@@ -874,11 +874,10 @@ def _process_pr(pr, cfg, state, force, mcp, force_size, rejudge, full, *, result
                                         requested_at=result["requestedAt"]):
         return dict(result, skipped="이미 리뷰함")
 
-    if pro and rcfg.get("usageSnapshots"):
-        reason = pro_review.quota_reason(rcfg["usageSnapshots"])
-        if reason:
-            _log("  " + reason)
-            return dict(result, event="PENDING", pending=True, deferred=True, posted=False, reason=reason)
+    reason = _quota_wait(cfg)
+    if reason:
+        return dict(result, event="PENDING", pending=True, deferred=True, posted=False,
+                    quotaWait=True, reason=reason)
 
     all_files = gh.pr_files(repo, number, account=acct)
     if meta.get("changedFiles") is not None and len(all_files) != meta["changedFiles"]:
@@ -2024,6 +2023,16 @@ def cmd_cap(args, cfg):
     return 0
 
 
+def _quota_wait(cfg):
+    review = cfg.get('review') or {}
+    if review.get('profile') == 'pro' and review.get('usageSnapshots'):
+        reason = pro_review.quota_reason(review['usageSnapshots'])
+        if reason:
+            _log('  ' + reason)
+            return reason
+    return ''
+
+
 def cmd_tick(args, cfg):
     # launchd 가 띄운 틱만 타이머 기준점이 된다 — 손으로 부른 틱은 launchd 의 시계와
     # 무관하다. stdout 이 bot.log 로 리다이렉트돼 있으면 launchd 가 띄운 것이다.
@@ -2035,6 +2044,8 @@ def cmd_tick(args, cfg):
         return 0
     if store.is_paused():
         _log("일시정지 상태입니다 (state/PAUSED). `review-bot resume` 으로 해제하세요.")
+        return 0
+    if _quota_wait(cfg):
         return 0
     if not store.acquire_lock():
         _log("이전 틱이 아직 돌고 있습니다 — 건너뜁니다.")
@@ -2258,6 +2269,8 @@ def _tick(cfg):
     queued_done = []
     for pr in targets:
         queued_done += _drain_queue(cfg, state, shared)
+        if _quota_wait(cfg):
+            break
         if updates.pending():
             _log('업데이트 예약 — 현재 PR 처리를 마쳐 다음 PR은 업데이트 후 실행합니다.')
             break
@@ -2374,10 +2387,12 @@ def _review_requested(cfg, repo, number, options, state, shared):
 
     `review-bot review` 가 바로 돌릴 때와 대기열에서 꺼내 돌릴 때가 같은 길을 탄다.
     결과 종류: done · skipped · failed · busy(다른 명령이 이 PR 을 잡고 있음) ·
-    blocked(정찰 불가로 시작하지 않음). busy 와 blocked 는 아무것도 하지 않은 것이라
+    blocked(정찰 불가) · quota(사용량 대기). busy · blocked · quota 는 처리 전이라
     대기열에 있던 요청은 그대로 남는다. 이미 리뷰한 커밋이어도 강제로 다시 본다.
     """
     cfg = _narrow(cfg, options.get("agents"), options.get("note"))
+    if _quota_wait(cfg):
+        return "quota", None
     with store.pr_lock(repo, number) as owned:
         if not owned:
             return "busy", None
@@ -2385,8 +2400,6 @@ def _review_requested(cfg, repo, number, options, state, shared):
             shared["mcp"], shared["blocked"] = _connect_repomind(cfg)
         if shared.get("blocked"):
             return "blocked", None
-        # 여기부터는 이 요청을 처리한 것이다. 실패해도 대기열로 돌아가지 않는다 —
-        # 같은 실패를 되풀이하느니 사람이 원인을 보고 다시 요청하는 편이 낫다.
         queue_mod.remove(repo, number)
         pr = {"repo": repo, "number": number, "title": ""}
         intent = drafts_mod.user_intent(repo, number)
@@ -2409,6 +2422,10 @@ def _review_requested(cfg, repo, number, options, state, shared):
             store.log_run({"repo": repo, "number": number, "error": str(e)[:300],
                            "headMoved": isinstance(e, reviewer.HeadMovedError)})
             return "failed", None
+        if r.get('quotaWait'):
+            # Usage can change while fetching PR metadata. Keep the original mode.
+            queue_mod.add(repo, number, options, front=True)
+            return "quota", r
         if r.get("skipped"):
             _log("건너뜀 — %s" % r["skipped"])
             if r.get("skipKind") == "size":
@@ -2442,7 +2459,7 @@ def _drain_queue(cfg, state, shared):
         repo, number = item["repo"], item["number"]
         _log("· 대기열 %s#%s (요청 %s)" % (repo, number, item.get("enqueuedAt") or "?"))
         outcome, r = _review_requested(cfg, repo, number, item.get("options") or {}, state, shared)
-        if outcome == "blocked":
+        if outcome in ("blocked", "quota"):
             break
         if outcome == "busy":
             _log("  건너뜀 — 다른 명령(게시 등)이 이 PR 을 잡고 있습니다. 대기열에 둡니다")
@@ -2505,6 +2522,10 @@ def cmd_review(args, cfg):
                "forceSize": bool(getattr(args, "force_size", False)),
                "full": bool(getattr(args, "full", False))}
     _narrow(cfg, options["agents"], options["note"])   # 잘못된 리뷰어 이름은 줄 세우기 전에 거절한다
+    if _quota_wait(cfg):
+        position = queue_mod.add(repo, number, options, front=getattr(args, "front", False))
+        _log("사용량 갱신 후 재개할 대기열에 넣었습니다 — %d번째" % position)
+        return 0
     if not store.acquire_lock():
         position = queue_mod.add(repo, number, options, front=getattr(args, "front", False))
         _log("봇이 다른 리뷰를 하고 있어 대기열에 넣었습니다 — %d번째. 하던 PR 이 끝나면 이어서 봅니다 "
@@ -2515,7 +2536,9 @@ def cmd_review(args, cfg):
         _recover_resources(cfg)
         state, shared = store.load(), {}
         outcome, r = _review_requested(cfg, repo, number, options, state, shared)
-        if outcome == "busy":
+        if outcome == "quota" and r is None:
+            queue_mod.add(repo, number, options, front=getattr(args, "front", False))
+        elif outcome == "busy":
             _log(PR_BUSY)
         elif outcome == "done":
             print(json.dumps(r, ensure_ascii=False, indent=2))

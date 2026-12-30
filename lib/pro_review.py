@@ -115,12 +115,15 @@ def quota_reason(path, now=None):
         stamp = datetime.fromisoformat(row['takenAt'].replace('Z', '+00:00'))
         if not 0 <= (now - stamp).total_seconds() <= 1800:
             return 'AIUsage 사용량 갱신 대기'
-        for key, label in [('fiveHourPct', '5시간'), ('sevenDayPct', '주간')]:
+        for key, label in [('sevenDayPct', '주간'), ('fiveHourPct', '5시간')]:
+            # Ultra reports a weekly limit without a five-hour window.
+            if key == 'fiveHourPct' and row.get('planName') == 'Ultra' and key not in row:
+                continue
             pct = row[key]
             if type(pct) not in (int, float) or not math.isfinite(pct) or not 0 <= pct <= 100:
                 raise ValueError
             if pct >= 95:
                 return 'Claude %s 한도 %.1f%% 사용, 갱신 대기' % (label, pct)
     except (OSError, IndexError, ValueError, KeyError, TypeError, AttributeError):
-        return 'AIUsage 5시간·주간 사용률 확인 대기'
+        return 'AIUsage 사용률 확인 대기'
     return ''

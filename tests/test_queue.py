@@ -86,6 +86,33 @@ class QueueCommandTests(QueueTests):
         self.assertEqual(self.reviewed, [])
         self.assertIn('대기열에 넣었습니다 — 1번째', self.logs[0])
 
+    def test_quota_preserves_requested_mode_until_a_fresh_tick(self):
+        import json
+        from datetime import datetime, timezone
+        path = self.root / 'snapshots.jsonl'
+        cfg = dict(CFG, review=dict(CFG['review'], profile='pro', usageSnapshots=str(path)))
+        def snapshot(percent):
+            path.write_text(json.dumps(dict(planName='Ultra', sevenDayPct=percent,
+                                            takenAt=datetime.now(timezone.utc).isoformat())))
+        snapshot(96)
+        self.assertEqual(self.bot['cmd_review'](self.args(7, reassess=True), cfg), 0)
+        with mock.patch.dict(self.globals, {'_tick': lambda cfg: self.bot['_drain_queue'](cfg, {}, {})}):
+            self.assertEqual(self.bot['cmd_tick'](None, cfg), 0)
+            self.assertEqual(queue.first()['options'], {'reassess': True})
+            self.assertFalse(self.reviewed)
+            snapshot(0)
+            self.bot['cmd_tick'](None, cfg)
+        self.assertFalse(queue.pending())
+        self.assertEqual(self.reviewed, [(7, True, ['a'])])
+
+    def test_quota_reached_during_metadata_keeps_queue_order(self):
+        queue.add('o/r', 7, {'full': True})
+        queue.add('o/r', 8)
+        with mock.patch.dict(self.globals, {'process_pr': mock.Mock(return_value={'quotaWait': True})}):
+            self.assertEqual(self.bot['_drain_queue'](CFG, {}, {}), [])
+        self.assertEqual(self.order(), [('o/r', 7), ('o/r', 8)])
+        self.assertEqual(queue.first()['options'], {'full': True})
+
     def test_fresh_decision_survives_queue(self):
         with mock.patch.object(store, 'acquire_lock', return_value=False):
             self.bot['cmd_review'](self.args(7, reassess=True), CFG)

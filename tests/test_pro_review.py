@@ -237,6 +237,24 @@ def test_incomplete_verification_does_not_drop_findings(tmp_path, monkeypatch, r
     assert all(f['_verify']['error'] for f in kept)
 
 
+def test_ultra_weekly_gate_and_reset(tmp_path):
+    path = tmp_path / 'snapshots.jsonl'
+    now = datetime.now(timezone.utc)
+    def check(**fields):
+        row = dict(planName='Ultra', sevenDayPct=94.9, takenAt=now.isoformat())
+        with path.open('a') as out:
+            out.write(json.dumps(dict(row, **fields)) + '\n')
+        return pro_review.quota_reason(path, now)
+    assert '주간' in check(sevenDayPct=95)
+    assert not check(sevenDayPct=0)
+    assert '5시간' in check(fiveHourPct=95)
+    assert check(fiveHourPct=None)
+    assert check(planName='Pro')
+    assert check(sevenDayPct=None)
+    assert check(takenAt=(now - timedelta(minutes=31)).isoformat())
+    assert not check(takenAt=(now - timedelta(minutes=30)).isoformat())
+
+
 def test_quota_gate(tmp_path, monkeypatch):
     file_path = tmp_path / 'snapshots.jsonl'
     now = datetime.now(timezone.utc)
