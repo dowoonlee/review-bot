@@ -133,6 +133,8 @@ class RustTests(unittest.TestCase):
         self.assertIn('services/collab', obligations.plan_gaps({'tests': [elsewhere]}, checks)[0])
         build_only = dict(test, command='cd services/collab && cargo build --locked')
         self.assertTrue(obligations.plan_gaps({'tests': [build_only]}, checks))
+        pinned = dict(test, command='cd services/collab && cargo +1.88.0 test --locked')
+        self.assertEqual(obligations.plan_gaps({'tests': [pinned]}, checks), [])
 
 
 class PlanTests(unittest.TestCase):

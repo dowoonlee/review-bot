@@ -183,6 +183,15 @@ def required_checks(files, cwd, image_build=False):
     return checks
 
 
+def image_limit(checks, configured):
+    """How many image items a plan may hold: never fewer than the derived checks demand.
+
+    A cap below the obligations makes every plan invalid (co#13933: nine images, cap four).
+    """
+    required = {path for check in checks if check['kind'] in (IMAGE, VULNERABILITY) for path in check['paths']}
+    return max(configured, len(required))
+
+
 def unbuilt_image(test):
     """An image the host could not build or pull (registry access, network, timeout)."""
     return bool(test.get('image')) and test.get('status') == 'failed' and test.get('failureKind') == 'environment'
@@ -256,7 +265,8 @@ def plan_gaps(plan, checks):
                 gaps.append('%s: 이 테스트 파일이 명령에 없습니다: %s' % (label, ', '.join(missing[:12]) +
                                                               (' 외 %d개' % (len(missing) - 12) if len(missing) > 12 else '')))
         if check['kind'] == RUST:
-            commands = [t.get('command') or '' for t in tests if 'cargo test' in (t.get('command') or '')]
+            commands = [t.get('command') or '' for t in tests
+                        if re.search(r'\bcargo\s+(?:\+\S+\s+)?test\b', t.get('command') or '')]
             missing = [c for c in check.get('crates', []) if not any(c == '.' or c in command for command in commands)]
             if missing:
                 gaps.append('%s: 이 크레이트에서 cargo test 를 실행하는 명령이 없습니다: %s' % (label, ', '.join(missing)))

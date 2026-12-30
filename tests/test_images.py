@@ -51,6 +51,25 @@ class ObligationTests(unittest.TestCase):
         with self.assertRaisesRegex(runtime.ExecutionError, '최대 2개'):
             runtime._check_plan(plan(*many), FILES, '/nonexistent', {'imageBuild': {'enabled': True, 'maxImages': 2}})
 
+    def test_the_limit_never_blocks_the_images_the_checks_demand(self):
+        names = ['svc/docker/%d.Dockerfile' % n for n in range(6)]
+        files = [{'filename': n, 'status': 'modified'} for n in names]
+        files[0]['patch'] = '+# CVE-2026-0001'      # 취약점 검사는 이미지마다 별도 항목을 요구한다
+        tests = [dict(item(dockerfile=n), id=n, name=n, covers=['image-build', 'image-vulnerability']) for n in names]
+        runtime._check_plan(plan(*tests), files, '/nonexistent', ON)
+        with self.assertRaisesRegex(runtime.ExecutionError, '계획에 없습니다'):
+            runtime._check_plan(plan(*tests[:4]), files, '/nonexistent', ON)
+        with self.assertRaisesRegex(runtime.ExecutionError, '최대 6개'):
+            runtime._check_plan(plan(*tests, dict(tests[0], id='extra')), files, '/nonexistent', ON)
+        with mock.patch.object(runtime.reviewer, '_run', return_value=plan(*tests)) as run:
+            runtime._plan({'_ci_evidence': []}, files, '/nonexistent', ON)
+        self.assertIn('최대 6개', run.call_args.args[0])
+
+    def test_an_empty_report_means_no_report(self):
+        test = {'id': 'a', 'name': 'a', 'command': 'true', 'required': True, 'report': ''}
+        runtime._check_plan(plan(test), [], '/nonexistent', {})
+        self.assertNotIn('report', test)
+
     def test_image_declaration_survives_a_retry(self):
         self.assertIn('image', validation._PLAN_FIELDS)
 

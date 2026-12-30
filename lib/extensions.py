@@ -88,6 +88,8 @@ def scenario_matches(test, check):
         words = shlex.split(test.get('command') or '')
     except ValueError:
         return False
+    if words[:3] in (['cd', '/work', '&&'], ['cd', '/work/', '&&']):
+        words = words[3:]     # 모든 명령은 이미 /work 에서 시작한다
     return (len(words) == 7 and words[:4] == ['xvfb-run', '-a', 'node', '/opt/review-extension/browser.mjs']
             and words[4] in check.get('inputs', []) and words[5] == 'scenario'
             and words[6].startswith('/work/') and words[6].endswith('.mjs') and '..' not in Path(words[6]).parts

@@ -859,7 +859,8 @@ def _plan(meta, files, cwd, cfg, requirements=None):
                'browserAssets에 있는 서버·fixture를 없다고 추정하지 말고 Read로 확인하세요. '
                '실제 컴포넌트 fixture로 검증할 수 있으며 실 서비스 인증정보가 필요하지 않습니다.\n')
     if images.enabled(cfg):
-        prompt += IMAGE_PROMPT % images.settings(cfg).get('maxImages', 4)
+        prompt += IMAGE_PROMPT % obligations.image_limit(
+            obligations.required_checks(files, cwd, True), images.settings(cfg).get('maxImages', 4))
     if requirements and not meta.get('_runtime_retry'):
         # Shown on the first attempt too, so the planner reuses these ids instead of
         # inventing parallel items that then pile up beside the originals.
@@ -900,6 +901,8 @@ def _check_plan(plan, files, cwd, cfg=None):
             raise ExecutionError('테스트 명령이 없습니다')
         if 'id' in test and (not isinstance(test['id'], str) or not test['id'].strip()):
             raise ExecutionError('테스트 id는 비어 있지 않은 문자열이어야 합니다')
+        if test.get('report') == '':
+            del test['report']     # 보고서가 없다는 뜻으로 빈 문자열을 낸 계획
         report = test.get('report')
         if isinstance(report, str) and report.startswith('/work/') and '..' not in Path(report).parts:
             report = str(Path(report).relative_to('/work'))
@@ -929,7 +932,8 @@ def _check_plan(plan, files, cwd, cfg=None):
                 images.validate(test)
             except images.PlanError as exc:
                 raise ExecutionError('image 항목 오류(%s): %s' % (test['name'], exc))
-    limit = images.settings(cfg).get('maxImages', 4)
+    checks = obligations.required_checks(files, cwd, images.enabled(cfg))
+    limit = obligations.image_limit(checks, images.settings(cfg).get('maxImages', 4))
     if sum(1 for t in plan['tests'] if 'image' in t) > limit:
         raise ExecutionError('image 항목은 PR 당 최대 %d개입니다. 변경의 핵심 변형만 남기세요.' % limit)
     _check_evidence_links(plan, files)
@@ -938,7 +942,7 @@ def _check_plan(plan, files, cwd, cfg=None):
     if plan.get('_meta', {}).get('salvaged'):
         plan['limitations'].append('실행 계획의 조사 예산이 소진되었습니다')
     validate_services(plan)
-    gaps = obligations.plan_gaps(plan, obligations.required_checks(files, cwd, images.enabled(cfg)))
+    gaps = obligations.plan_gaps(plan, checks)
     if gaps:
         raise ExecutionError('변경 유형별 필수 검증이 계획에 없습니다: ' + '; '.join(gaps))
 

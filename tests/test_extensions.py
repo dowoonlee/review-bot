@@ -70,3 +70,11 @@ def test_fixed_package_check_is_artifact_evidence_without_judge_mapping(tmp_path
     assert path in policy.artifact_checks(payload)
     tests[0]['command'] = 'true'
     assert path not in policy.artifact_checks(payload)
+
+
+def test_scenario_may_enter_the_directory_it_already_runs_in():
+    check = {'inputs': ['services/chrome-extension']}
+    run = 'xvfb-run -a node /opt/review-extension/browser.mjs services/chrome-extension scenario /work/probe.mjs'
+    matches = lambda command: extensions.scenario_matches({'command': command, 'scopeReason': 'x'}, check)
+    assert matches(run) and matches('cd /work && ' + run)
+    assert not matches('cd /tmp && ' + run) and not matches('true && ' + run) and not matches(run + ' || true')
