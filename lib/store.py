@@ -2,6 +2,7 @@
 import json
 import fcntl
 import os
+import threading
 import time
 from contextlib import contextmanager
 
@@ -365,6 +366,11 @@ def read_schedule():
 
 
 CURRENT = os.path.join(STATE_DIR, "current.json")
+# 이 프로세스가 리뷰 중인 PR. 워커 스레드들이 세션을 넣고 빼는 동안 메인 스레드가 진행률을
+# 고치므로, 파일을 되읽어 고치지 않고 이 값을 lock 안에서 고쳐 통째로 쓴다. 틱과 동시에
+# 도는 다른 명령(게시 등)에서는 비어 있어, 남의 current.json 을 건드리지 않는다.
+_CURRENT = None
+_CURRENT_LOCK = threading.Lock()
 
 
 def set_current(data):
@@ -373,18 +379,54 @@ def set_current(data):
     워크트리 경로에는 저장소와 번호밖에 없어서, 누가 낸 PR 인지·누가 리뷰를
     요청했는지는 여기서만 알 수 있다. 리뷰가 끝나면 지운다.
     """
+    global _CURRENT
+    with _CURRENT_LOCK:
+        _CURRENT = dict(data, sessions=[])
+        _write_current()
+
+
+def update_current(**fields):
+    """리뷰 중인 PR 의 진행 상황을 고친다. 리뷰 중이 아니면 아무것도 하지 않는다."""
+    with _CURRENT_LOCK:
+        if _CURRENT is not None:
+            _CURRENT.update(fields)
+            _write_current()
+
+
+@contextmanager
+def live_session(session_id, task):
+    """claude 가 도는 동안만 `sessions` 에 올려 둔다 — 앱의 라이브 세션이 이 목록이다."""
+    entry = {"id": session_id, "task": task}
+    with _CURRENT_LOCK:
+        owner = _CURRENT
+        if owner is not None:
+            owner["sessions"].append(entry)
+            _write_current()
+    try:
+        yield
+    finally:
+        with _CURRENT_LOCK:
+            if owner is not None and owner is _CURRENT:
+                owner["sessions"].remove(entry)
+                _write_current()
+
+
+def _write_current():
     _ensure()
     tmp = CURRENT + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+        json.dump(_CURRENT, f, ensure_ascii=False, indent=2)
     os.replace(tmp, CURRENT)
 
 
 def clear_current():
-    try:
-        os.remove(CURRENT)
-    except OSError:
-        pass
+    global _CURRENT
+    with _CURRENT_LOCK:
+        _CURRENT = None
+        try:
+            os.remove(CURRENT)
+        except OSError:
+            pass
 
 
 def read_current():
@@ -440,6 +482,8 @@ def acquire_lock():
                     else:
                         guard.close()
                         return False
+        # 강제 종료된 틱이 남긴 것. 두면 새 틱이 그 세션들을 돌리는 것처럼 보인다.
+        clear_current()
         with open(LOCK, 'w', encoding='utf-8') as f:
             f.write('%d %s v2\n' % (os.getpid(), time.strftime('%Y-%m-%dT%H:%M:%S')))
     except BaseException:

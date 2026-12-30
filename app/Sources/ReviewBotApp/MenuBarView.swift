@@ -87,6 +87,9 @@ struct MenuBarView: View {
                         Text("· \(by) 요청").f(.caption2).foregroundStyle(.secondary)
                     }
                 }
+                if let coverage = c.coverage {
+                    Text(coverage.summary).f(.caption2, digits: true).foregroundStyle(.secondary)
+                }
             }
             if !store.queue.isEmpty {
                 // 다음에 볼 것 — 직접 요청해 줄 세운 리뷰.

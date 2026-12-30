@@ -222,7 +222,11 @@ struct DashboardView: View {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     ReviewQueueSection(selection: $selection)
                     if !store.live.isEmpty {
-                        sidebarSection("라이브 세션") {
+                        sidebarSection("라이브 세션 \(store.live.count)개") {
+                            if let coverage = store.current?.coverage {
+                                Text(coverage.summary).f(.caption2, digits: true)
+                                    .foregroundStyle(.secondary).padding(.horizontal, 12)
+                            }
                             ForEach(store.live) { session in
                                 navigationRow(.live(session.id)) {
                                     HStack(spacing: 8) {

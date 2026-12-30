@@ -229,7 +229,7 @@ final class BotStore {
         readLog()
         readReviewed()
         readFlags()
-        readCurrent()          // 라이브 세션이 지금 실행의 시작 시각으로 지난 것을 거른다
+        readCurrent()          // 라이브 세션 목록이 여기서 나온다 — readFlags 다음이어야 한다
         readLiveSessions()
         readMode()
         readDrafts()
@@ -465,52 +465,37 @@ final class BotStore {
 
     // MARK: 살아 있는 세션
 
+    /// 봇이 지금 돌리고 있다고 적은 세션만 보인다. transcript 는 세션이 끝나도 남으므로
+    /// 파일을 세면 이미 끝난 묶음까지 라이브로 잡힌다.
     private func readLiveSessions() {
-        let fm = FileManager.default
-        guard let wts = try? fm.contentsOfDirectory(atPath: BotPaths.worktrees.path) else {
-            live = []; return
-        }
-        var found: [LiveSession] = []
-        for wt in wts {
-            let wtPath = BotPaths.worktrees.appending(path: wt).path
-            let dir = BotPaths.sessionDir(forWorktree: wtPath)
-            guard let files = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
-            let cutoff = LiveSession.cutoff(worktree: wt, current: current)
-            for file in files where file.hasSuffix(".jsonl") {
-                let url = dir.appending(path: file)
-                // 지난 실행의 transcript 는 읽지도 않는다 — PR 한 건에 수십 MB 가 남아 있다.
-                if let cutoff,
-                   let modified = try? fm.attributesOfItem(atPath: url.path)[.modificationDate] as? Date,
-                   modified < cutoff { continue }
-                if let s = readSession(url, pr: wt) { found.append(s) }
-            }
-        }
-        live = LiveSession.latestPerTask(found)
+        // 죽은 봇이 남긴 current.json 일 수 있다.
+        let run = running?.alive == true ? current : nil
+        live = run.map { run in (run.sessions ?? []).map { readSession($0, of: run) } } ?? []
+        let ids = Set(live.map(\.id))
+        sessionOffsets = sessionOffsets.filter { ids.contains($0.key) }
+        sessionCache = sessionCache.filter { ids.contains($0.key) }
     }
 
-    private func readSession(_ url: URL, pr: String) -> LiveSession? {
+    /// 막 시작해 transcript 가 아직 없는 세션도 턴 0 으로 보인다.
+    private func readSession(_ running: RunningSession, of run: CurrentRun) -> LiveSession {
+        let url = run.transcript(of: running)
+        var s = sessionCache[url.path] ?? LiveSession(
+            id: url.path, agent: SessionLabel.task(running.task) ?? running.task,
+            pr: "\(run.repo)#\(run.number)",
+            turns: 0, tools: [:], lastTool: "", lastDetail: "",
+            updatedAt: Date(), deniedTools: 0)
+        defer { sessionCache[url.path] = s }
         var offset = sessionOffsets[url.path] ?? 0
         let fresh = newBytes(url, offset: &offset)
         sessionOffsets[url.path] = offset
-        guard let tail = fresh else { return sessionCache[url.path] }
-        let data = tail.data
-        // 세션 파일이 새로 시작됐으면 쌓아 둔 턴 수는 의미가 없다.
-        if tail.restarted { sessionCache[url.path] = nil }
-
-        var s = sessionCache[url.path] ?? LiveSession(
-            id: url.path, agent: SessionLabel.pending, pr: pr.replacingOccurrences(of: "__", with: "/"),
-            turns: 0, tools: [:], lastTool: "", lastDetail: "",
-            updatedAt: Date(), deniedTools: 0)
+        guard let data = fresh?.data else { return s }
 
         for line in data.split(separator: UInt8(ascii: "\n")) where !line.isEmpty {
             guard let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any]
             else { continue }
             s.turns += 1
-            guard let message = obj["message"] as? [String: Any] else { continue }
-            if s.agent == SessionLabel.pending, obj["type"] as? String == "user",
-               let content = message["content"] as? String,
-               let name = SessionLabel.parse(content) { s.agent = name }
-            guard let blocks = message["content"] as? [[String: Any]] else { continue }
+            guard let message = obj["message"] as? [String: Any],
+                  let blocks = message["content"] as? [[String: Any]] else { continue }
             for b in blocks {
                 switch b["type"] as? String {
                 case "tool_use":
@@ -523,15 +508,8 @@ final class BotStore {
                 default: break
                 }
             }
-            if s.agent == SessionLabel.pending, obj["type"] as? String == "user",
-               let blocks = message["content"] as? [[String: Any]] {
-                for b in blocks where b["type"] as? String == "text" {
-                    if let name = SessionLabel.parse((b["text"] as? String) ?? "") { s.agent = name }
-                }
-            }
         }
         s.updatedAt = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? Date()
-        sessionCache[url.path] = s
         return s
     }
 

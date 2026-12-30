@@ -32,9 +32,11 @@ struct HomePaneView: View {
 
     private var nowCard: some View {
         let live = store.live
+        // 세션 사이(컨테이너 실행 등)에는 live 가 비어 있어도 리뷰 중이다.
+        let reviewing = store.health == .running ? store.current : nil
         return card {
             HStack(alignment: .top, spacing: 12) {
-                if !live.isEmpty {
+                if reviewing != nil {
                     ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: store.paused != nil ? "pause.circle" : "checkmark.circle")
@@ -42,11 +44,16 @@ struct HomePaneView: View {
                         .foregroundStyle(store.paused != nil ? Color.orange : .green)
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    if let c = store.current, !live.isEmpty {
+                    if let c = reviewing {
                         Text("리뷰 중 — \(c.label)").f(.title3, .semibold)
                         Text(c.title ?? "").f(.callout).foregroundStyle(.secondary).lineLimit(2)
-                        Text(live.map { "\($0.agent) 턴 \($0.turns)" }.joined(separator: " · "))
-                            .f(.caption).foregroundStyle(.tertiary)
+                        if let coverage = c.coverage {
+                            Text(coverage.summary).f(.caption, digits: true).foregroundStyle(.secondary)
+                        }
+                        if !live.isEmpty {
+                            Text(live.map { "\($0.agent) 턴 \($0.turns)" }.joined(separator: " · "))
+                                .f(.caption).foregroundStyle(.tertiary)
+                        }
                     } else if store.paused != nil {
                         Text("일시정지").f(.title3, .semibold)
                         Text("`review-bot resume` 또는 설정에서 다시 켭니다")
@@ -63,7 +70,7 @@ struct HomePaneView: View {
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(store.postMode.tint.opacity(0.18), in: Capsule())
                     Button("지금 틱") { Task { await store.tickNow() } }
-                        .f(.caption).disabled(store.busy != nil || !live.isEmpty)
+                        .f(.caption).disabled(store.busy != nil || reviewing != nil)
                 }
             }
         }

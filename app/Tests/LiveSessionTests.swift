@@ -2,43 +2,17 @@ import XCTest
 @testable import ReviewBotApp
 
 final class LiveSessionTests: XCTestCase {
-    private func session(_ id: String, _ agent: String, at seconds: TimeInterval,
-                         pr: String = "skcc-ai/c2-10124") -> LiveSession {
-        LiveSession(id: id, agent: agent, pr: pr, turns: 0, tools: [:], lastTool: "", lastDetail: "",
-                    updatedAt: Date(timeIntervalSince1970: seconds), deniedTools: 0)
+    func testRunningSessionsPointAtTheirOwnTranscripts() throws {
+        let json = #"{"repo":"skcc-ai/c2","number":10124,"sessions":[{"id":"abc","task":"batch-002-code-reviewer"}]}"#
+        let run = try JSONDecoder().decode(CurrentRun.self, from: Data(json.utf8))
+        let session = try XCTUnwrap(run.sessions?.first)
+        let url = run.transcript(of: session)
+        XCTAssertEqual(url.lastPathComponent, "abc.jsonl")
+        XCTAssertTrue(url.deletingLastPathComponent().lastPathComponent.hasSuffix("-state-wt-skcc-ai--c2-10124"))
     }
 
-    private func run(_ repo: String, _ number: Int, startedAt: String?) -> CurrentRun {
-        CurrentRun(repo: repo, number: number, startedAt: startedAt)
-    }
-
-    func testCutoffIsTheRunStartOnlyForItsOwnWorktree() {
-        let current = run("skcc-ai/c2", 10124, startedAt: "2026-11-13T15:38:54")
-        XCTAssertEqual(LiveSession.cutoff(worktree: "skcc-ai__c2-10124", current: current),
-                       RunRecord.stamp.date(from: "2026-11-13T15:38:54"))
-        XCTAssertNil(LiveSession.cutoff(worktree: "skcc-ai__c2-1012", current: current))
-        XCTAssertNil(LiveSession.cutoff(worktree: "skcc-ai__c2-10124", current: nil))
-        XCTAssertNil(LiveSession.cutoff(worktree: "skcc-ai__c2-10124",
-                                        current: run("skcc-ai/c2", 10124, startedAt: nil)))
-    }
-
-    func testRetriesOfOneTaskCollapseToTheLatest() {
-        let kept = LiveSession.latestPerTask([
-            session("a", "code-reviewer · 묶음 3", at: 10),
-            session("b", "code-reviewer · 묶음 3", at: 30),
-            session("c", "code-reviewer · 묶음 3", at: 20),
-            session("d", "security-reviewer · 묶음 3", at: 25),
-        ])
-        XCTAssertEqual(kept.map(\.id), ["b", "d"])
-    }
-
-    func testSameTaskOnAnotherPRAndUnnamedSessionsStayApart() {
-        let kept = LiveSession.latestPerTask([
-            session("a", "최종 판정", at: 10),
-            session("b", "최종 판정", at: 20, pr: "skcc-ai/c2-10107"),
-            session("c", SessionLabel.pending, at: 30),
-            session("d", SessionLabel.pending, at: 40),
-        ])
-        XCTAssertEqual(kept.map(\.id), ["d", "c", "b", "a"])
+    func testARunRecordedByAnOlderBotStillDecodes() throws {
+        let run = try JSONDecoder().decode(CurrentRun.self, from: Data(#"{"repo":"o/r","number":1}"#.utf8))
+        XCTAssertNil(run.sessions)
     }
 }

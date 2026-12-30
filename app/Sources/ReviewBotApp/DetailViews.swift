@@ -498,7 +498,7 @@ struct LiveDetailView: View {
             }
             .f(.caption).foregroundStyle(.secondary)
             if let coverage = c.coverage {
-                Text("\(coverage.batches)묶음 · 묶음 검토 \(coverage.completed)/\(coverage.planned) · 통합 검토 \(coverage.integrationCompleted)/\(coverage.integrationPlanned)")
+                Text("\(coverage.batches)묶음 · \(coverage.summary)")
                     .f(.caption, digits: true).foregroundStyle(.secondary)
             }
             HStack(spacing: 14) {

@@ -17,11 +17,13 @@ import subprocess
 import threading
 import tempfile
 import time
+import uuid
 
 from lib import batches as batch_mod
 from lib import agents as agents_mod
 from lib import config as cfg_mod
 from lib import policy
+from lib import store
 from lib import usage
 
 from lib.paths import HOME
@@ -583,9 +585,11 @@ def _run(prompt, cwd, model, max_turns, timeout, tag, tools=ALLOWED_TOOLS,
 
 
 def _run_model(prompt, cwd, model, max_turns, timeout, tag, tools, key, mcp):
-    # Stable machine-readable task identity for the menu-bar session list.
+    # Names the task in the transcript itself, for reading a failed review later.
     prompt = "<!-- review-bot-task: %s -->\n%s" % (tag, prompt)
-    cmd = ["claude", "-p", "--output-format", "json", "--model", model] + HARDENING
+    # 우리가 정한 ID 라야 도는 동안 앱이 transcript 를 찾을 수 있다 — 봉투는 끝나야 나온다.
+    sid = str(uuid.uuid4())
+    cmd = ["claude", "-p", "--session-id", sid, "--output-format", "json", "--model", model] + HARDENING
     if max_turns and max_turns > 0:      # 0 이면 상한을 걸지 않는다
         cmd += ["--max-turns", str(max_turns)]
     # --tools 가 도구 집합을 정하고, --allowedTools 는 그것들을 물어보지 않고 쓰게 한다.
@@ -603,7 +607,8 @@ def _run_model(prompt, cwd, model, max_turns, timeout, tag, tools, key, mcp):
         env_extra = mcp.env()
     if allow:
         cmd += ["--allowedTools", ",".join(allow)]
-    out, err, rc = _invoke(cmd, prompt, cwd, timeout, env_extra)
+    with store.live_session(sid, tag):
+        out, err, rc = _invoke(cmd, prompt, cwd, timeout, env_extra)
     envelope = _envelope(out)
     usage.add(envelope)
     spent = float((envelope or {}).get("total_cost_usd") or 0.0)
@@ -622,8 +627,9 @@ def _run_model(prompt, cwd, model, max_turns, timeout, tag, tools, key, mcp):
         cmd2 = (["claude", "-p", "--resume", sid, "--output-format", "json",
                  "--model", model, "--max-turns", "1", "--tools", ""] + HARDENING)
         try:
-            out2, _err2, rc2 = _invoke(cmd2, FINISH_PROMPT, cwd, min(timeout, 300),
-                                       env_extra)
+            with store.live_session(sid, tag):
+                out2, _err2, rc2 = _invoke(cmd2, FINISH_PROMPT, cwd, min(timeout, 300),
+                                           env_extra)
         except ReviewError as e:
             raise ReviewError("턴 예산 소진 뒤 마무리 실패: %s" % e, cost=spent)
         env2 = _envelope(out2)

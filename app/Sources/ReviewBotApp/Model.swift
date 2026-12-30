@@ -433,26 +433,6 @@ struct LiveSession: Identifiable, Sendable {
         tools.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: " · ")
     }
     var idleSeconds: Int { max(0, Int(Date().timeIntervalSince(updatedAt))) }
-
-    /// 이 워크트리에서 이 시각보다 먼저 멈춘 transcript 는 지난 실행의 것이다.
-    ///
-    /// 실패한 리뷰는 transcript 를 남기고, 같은 PR 을 다시 리뷰하면 같은 디렉터리에 쌓인다.
-    /// 지금 도는 실행의 워크트리가 아니면 기준이 없으므로 거르지 않는다.
-    static func cutoff(worktree: String, current: CurrentRun?) -> Date? {
-        guard let c = current,
-              worktree == "\(c.repo.replacingOccurrences(of: "/", with: "__"))-\(c.number)"
-        else { return nil }
-        return c.started
-    }
-
-    /// 같은 작업을 다시 시도하면 세션 파일이 새로 생긴다 — 작업마다 가장 최근 것만 남긴다.
-    /// 아직 이름을 못 읽은 세션은 서로 다른 작업일 수 있어 묶지 않는다.
-    static func latestPerTask(_ sessions: [LiveSession]) -> [LiveSession] {
-        var seen = Set<String>()
-        return sessions.sorted { $0.updatedAt > $1.updatedAt }.filter {
-            $0.agent == SessionLabel.pending || seen.insert("\($0.pr)|\($0.agent)").inserted
-        }
-    }
 }
 
 // MARK: - 게시를 기다리는 초안
@@ -696,6 +676,16 @@ struct ReviewCoverage: Decodable, Sendable {
     var completed: Int
     var integrationPlanned: Int
     var integrationCompleted: Int
+
+    var summary: String {
+        "묶음 검토 \(completed)/\(planned) · 통합 검토 \(integrationCompleted)/\(integrationPlanned)"
+    }
+}
+
+/// 봇이 지금 돌리고 있는 `claude -p` 하나. 끝나면 봇이 목록에서 뺀다.
+struct RunningSession: Decodable, Sendable {
+    var id: String      // claude 세션 ID — transcript 파일 이름
+    var task: String    // batch-002-code-reviewer
 }
 
 /// 봇이 바쁠 때 요청해 줄을 서 있는 리뷰 (state/queue.json 의 한 줄).
@@ -726,6 +716,12 @@ struct CurrentRun: Decodable, Sendable {
     var url: String?
     /// 지금 어느 단계인지 — 봇이 진행 로그 한 줄을 그대로 적어 둔다.
     var phase: String?
+    var sessions: [RunningSession]?
+
+    func transcript(of session: RunningSession) -> URL {
+        let worktree = BotPaths.worktrees.appending(path: "\(repo.replacingOccurrences(of: "/", with: "__"))-\(number)")
+        return BotPaths.sessionDir(forWorktree: worktree.path).appending(path: "\(session.id).jsonl")
+    }
 
     var label: String { "\(repo.split(separator: "/").last.map(String.init) ?? repo)#\(number)" }
     var started: Date? { RunRecord.stamp.date(from: startedAt ?? "") }

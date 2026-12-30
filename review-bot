@@ -944,9 +944,7 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                 _log("  %s — 묶음 검토 %d/%d · 통합 %d/%d" % (
                     tag, coverage["completed"], coverage["planned"],
                     coverage["integrationCompleted"], coverage["integrationPlanned"]))
-                current = store.read_current() or {}
-                current.update(phase=tag, coverage=coverage)
-                store.set_current(current)
+                store.update_current(phase=tag, coverage=coverage)
 
             # 리뷰어는 Bash 가 없어 이력을 스스로 캐지 못한다. 워크트리에 남의 PR 코드가
             # 펼쳐져 있는 이상 거기서 명령이 돌게 할 수는 없으므로, 신뢰되는 이쪽에서
@@ -964,9 +962,7 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                     "RepoMind" if mcp else "없음"))
             def runtime_progress(message):
                 _log("  " + message)
-                current = store.read_current() or {}
-                current.update(phase=message)
-                store.set_current(current)
+                store.update_current(phase=message)
 
             if needs_execution:
                 meta['_runtime'] = runtime.collect(
