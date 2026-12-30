@@ -77,6 +77,30 @@ class DeclarationTests(unittest.TestCase):
                 'FROM node-bin AS again\nFROM scratch\nARG BASE\nFROM ${BASE}\nfrom node:22@sha256:abc\n# FROM ignored:1\n')
         self.assertEqual(images.external_bases(text), ['node:22@sha256:abc', 'cgr.dev/x/y:1'])
 
+    def test_external_bases_ignore_heredoc_bodies_and_continuation_lines(self):
+        # co#13942: a Python file written by a heredoc was read as `FROM fastmcp...`.
+        text = ('FROM python:3.12-slim AS runtime\n'
+                "RUN cat > /usr/local/sitecustomize.py <<'EOF'\n"
+                'try:\n'
+                '    from fastmcp.client.transports.http import StreamableHttpTransport\n'
+                'from os import path\n'
+                'EOF\n'
+                'RUN python - <<-PY && echo done\n'
+                '\tfrom json import loads\n'
+                '\tPY\n'
+                'COPY <<one <<"two" /out/\n'
+                'from first import x\n'
+                'one\n'
+                'from second import y\n'
+                'two\n'
+                'RUN echo start \\\n'
+                '    # a comment between continued lines\n'
+                '    from continued.line \\\n'
+                '    && true\n'
+                'RUN cat <<<"from herestring import z"\n'
+                'FROM debian:13 AS last\n')
+        self.assertEqual(images.external_bases(text), ['python:3.12-slim', 'debian:13'])
+
     def test_failure_kind_separates_unreachable_from_a_failing_step(self):
         self.assertEqual(images.failure_kind('ERROR: pull access denied for corp/base'), 'environment')
         self.assertEqual(images.failure_kind('process "/bin/sh -c test -s /x" did not complete successfully: exit code: 1'), 'test')

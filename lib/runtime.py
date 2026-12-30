@@ -542,7 +542,7 @@ def _recheck_flaky(evidence, cfg, status, prepare):
         try:
             rerun = _test(prepare(), test, cfg)
         except (ExecutionError, OSError, subprocess.SubprocessError) as exc:
-            evidence.setdefault('notes', []).append('실패 재실행을 하지 못해 실패를 그대로 둡니다: ' + str(exc)[:200])
+            evidence.setdefault('notes', []).append('실패 재실행을 하지 못해 실패를 그대로 둡니다: ' + brief(exc))
             continue
         test['rerun'] = {'exitCode': rerun.get('exitCode'), 'log': rerun.get('log')}
         mark_flaky(test, base, rerun)
@@ -667,6 +667,24 @@ def ci_replaces(meta, test):
 
 class ExecutionError(Exception):
     pass
+
+
+def brief(error, limit=200):
+    """One line for a note: where it failed, then the end of the output.
+
+    A failed step's message is its stage and the last 3000 bytes of its log. The cause is
+    at the end; cutting from the front showed an install log and broke the list it was
+    printed in (co#13942).
+    """
+    lines = [' '.join(line.split()) for line in str(error).splitlines() if line.strip()]
+    if len(lines) < 2:
+        return ''.join(lines)[:limit]
+    tail = []
+    for line in reversed(lines[1:]):
+        if tail and len(' / '.join([line] + tail)) > limit:
+            break
+        tail.insert(0, line)
+    return '%s — %s' % (lines[0][:limit], ' / '.join(tail)[-limit:])
 
 
 visual_required_paths = obligations.visual_required_paths
@@ -1490,7 +1508,7 @@ def _browser_baseline(meta, plan, evidence, cwd, cfg, env, status):
         evidence['visual'] = visual
     except (ExecutionError, reviewer.ReviewError, OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
         record.update(status='error', error=str(exc)[:1000])
-        evidence.setdefault('notes', []).append('기준선 화면을 잡지 못해 화면 판정을 그대로 둡니다: ' + str(exc)[:200])
+        evidence.setdefault('notes', []).append('기준선 화면을 잡지 못해 화면 판정을 그대로 둡니다: ' + brief(exc))
     finally:
         if container:
             try:
@@ -1559,6 +1577,27 @@ def base_command(command, added):
     return rewritten, [path(t) for t in dropped]
 
 
+def base_setup(setup, added):
+    """(the setup made to continue past a failing line, the lines that name a file this PR
+    adds), or (setup, []) when no line names one.
+
+    base does not have those files, so under `bash -e` the first such line ends the setup
+    and no baseline is taken at all (co#13942: `cp` of the new constraints file). Taking
+    the lines out instead left an `if` without its body and a `fi` without its `if`, so
+    the script stays whole and only stops ending at the first failure. A base test that
+    then fails for want of setup fails differently from head and stays a failure.
+    """
+    def names_added(line):
+        for token in line.split():
+            name = token.strip('\'"();')
+            if '.' in name.rsplit('/', 1)[-1] and any(
+                    a == name or a.endswith('/' + name) or name.endswith('/' + a) for a in added):
+                return True
+        return False
+    naming = [line.strip() for line in setup.splitlines() if names_added(line)]
+    return ('set +e\n%s\ntrue' % setup, naming) if naming else (setup, [])
+
+
 def _added_files(cwd, base_sha, paths, env=None):
     """Changed files that do not exist on the merge-base."""
     return [p for p in paths or [] if subprocess.run(
@@ -1584,9 +1623,15 @@ def _baseline(meta, plan, evidence, cwd, cfg, env, status):
         container = Container(directory, cfg)
         _LIVE_CONTAINERS.add(container.name)
         status('기준선 준비 — base %s 에서 검증 명령 %d개 재실행' % (record['sha'][:10], len(failed) + len(comparisons)))
-        record.update(_provision(container, record['sha'], cwd, cfg, plan, browser=False,
-                                 database_required=False))
         added = _added_files(cwd, record['sha'], evidence.get('changedFiles'), env)
+        setup, missing = base_setup(plan.get('setup') or '', added)
+        if missing:
+            record['setupMissingOnBase'] = missing
+            evidence.setdefault('notes', []).append(
+                '기준선 setup 의 %d줄이 이 PR 이 추가한 파일을 써서, base 에서는 실패한 줄을 넘기고 계속했습니다: %s'
+                % (len(missing), ' / '.join(missing)[:300]))
+        record.update(_provision(container, record['sha'], cwd, cfg, dict(plan, setup=setup), browser=False,
+                                 database_required=False))
         without_database = (record.get('databaseSetup') or {}).get('status') == 'failed'
         for test in failed + comparisons:
             if without_database and 'postgres' in (test.get('requires') or []):
@@ -1611,9 +1656,9 @@ def _baseline(meta, plan, evidence, cwd, cfg, env, status):
         record['status'] = 'complete'
     except (ExecutionError, OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
         record['status'] = 'error'
-        record['error'] = str(exc)[:1000]
+        record['error'] = brief(exc, 500)
         evidence.setdefault('notes', []).append(
-            '기준선을 잡지 못해 실패한 테스트를 그대로 둡니다: ' + str(exc)[:200])
+            '기준선을 잡지 못해 실패한 테스트를 그대로 둡니다: ' + brief(exc))
     finally:
         if container:
             try:
@@ -1634,7 +1679,7 @@ def _image_baseline(meta, evidence, cwd, cfg, env, status):
     try:
         sha = _merge_base(cwd, meta.get('baseRefOid'), meta['headRefOid'], env)
     except (ExecutionError, OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
-        evidence.setdefault('notes', []).append('이미지 기준선을 잡지 못했습니다: ' + str(exc)[:200])
+        evidence.setdefault('notes', []).append('이미지 기준선을 잡지 못했습니다: ' + brief(exc))
         return
     for test in failed:
         test['baselineAttempted'] = True

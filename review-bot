@@ -438,7 +438,7 @@ def _summary_body(payload, inline, demoted, verdict=None, note=None):
             parts.append("- 기준선: base `%s` 에서 실패한 명령 %d개를 같은 절차로 재실행했습니다."
                          % (str(baseline.get("sha"))[:10], len(baseline.get("tests") or [])))
         elif baseline.get("status") == "error":
-            parts.append("- 기준선: 잡지 못했습니다 — 실패한 테스트를 그대로 둡니다 (%s)" % str(baseline.get("error"))[:120])
+            parts.append("- 기준선: 잡지 못했습니다 — 실패한 테스트를 그대로 둡니다 (%s)" % runtime.brief(baseline.get("error"), 120))
         for check in evidence.get("requiredChecks") or []:
             if check["kind"] == "visual":
                 continue
@@ -1258,7 +1258,8 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
         path = store.draft_path(repo, number)
         with open(path, "w", encoding="utf-8") as fp:
             fp.write("<!-- event: %s -->\n" % verdict["event"])
-            fp.write(body + "\n\n---\n\n")
+            # 인라인이 없으면 아래 구획의 구분선과 겹쳐 두 줄이 된다.
+            fp.write(body + "\n\n" + ("---\n\n" if comments else ""))
             for c in comments:
                 fp.write("### %s:%s\n%s\n\n" % (c["path"], c["line"], c["body"]))
             if dropped:

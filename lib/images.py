@@ -27,6 +27,7 @@ _PATH = re.compile(r'[A-Za-z0-9._@+-]+(/[A-Za-z0-9._@+-]+)*')
 _ARG = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 _REFERENCE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/:@-]*')
 _FROM = re.compile(r'^[ \t]*FROM[ \t]+((?:--\S+[ \t]+)*)(\S+)(?:[ \t]+AS[ \t]+(\S+))?', re.I | re.M)
+_HEREDOC = re.compile(r'(?<!<)<<(-?)[ \t]*([\'"]?)([A-Za-z_][A-Za-z0-9_.-]*)\2')
 # The builder could not get what it needs from outside; says nothing about the Dockerfile.
 _UNREACHABLE = re.compile(
     r'pull access denied|unauthorized|authentication required|denied: requested access'
@@ -108,10 +109,32 @@ def dockerfiles(test):
     return [image.get('dockerfile')] + [b.get('dockerfile') for b in image.get('bases') or [] if isinstance(b, dict)]
 
 
+def _instruction_starts(text):
+    """The lines that begin an instruction: no heredoc body, no continuation line.
+
+    A script written into the image is not Dockerfile text. co#13942 writes a Python file
+    with `from fastmcp.client.transports.http import ...` in a heredoc; read as a FROM, it
+    became a base image to pull and the build never started.
+    """
+    pending, continued = [], False
+    for line in text.splitlines():
+        if pending:
+            strip_tabs, word = pending[0]
+            if (line.lstrip('\t') if strip_tabs else line) == word:
+                pending.pop(0)
+            continue
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue  # Neither ends a continued instruction.
+        if not continued:
+            yield line
+        pending = [(bool(dash), word) for dash, _, word in _HEREDOC.findall(line)]
+        continued = line.rstrip().endswith(('\\', '`')) and not pending
+
+
 def external_bases(text):
     """Image references the Dockerfile pulls: not an earlier stage, scratch or an ARG."""
     stages, found = set(), []
-    for _, reference, name in _FROM.findall(text):
+    for _, reference, name in _FROM.findall('\n'.join(_instruction_starts(text))):
         if (reference.lower() not in stages and reference.lower() != 'scratch' and '$' not in reference
                 and _REFERENCE.fullmatch(reference) and reference not in found):
             found.append(reference)

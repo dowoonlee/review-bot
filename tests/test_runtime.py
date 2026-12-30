@@ -226,6 +226,33 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(runtime.base_command('pytest -q tests/a/test_new.py --junitxml=/work/results/r.xml',
                                               ['svc/tests/a/test_new.py']), (None, []))
 
+    def test_base_setup_continues_past_lines_that_use_files_this_pr_adds(self):
+        """base 에 없는 파일을 복사하는 한 줄이 setup 전체를 끝내 기준선을 통째로 잃었다 (co#13942).
+
+        그 줄만 빼면 여러 줄 `if … fi` 가 깨져 문법 오류로 또 잃는다 — 스크립트는 그대로 둔다.
+        """
+        added = ['svc/sandbox/constraints.txt', 'scripts/compile.sh']
+        setup = ('uv sync --locked\n'
+                 'cp svc/sandbox/constraints.txt /tmp/committed\n'
+                 'if bash scripts/compile.sh > /work/results/c.log 2>&1; then\n'
+                 '  cp "/work/svc/sandbox/constraints.txt" /work/results/r.txt\n'
+                 'fi\n'
+                 '(cd svc && uv sync --locked)')
+        script, missing = runtime.base_setup(setup, added)
+        self.assertEqual(script, 'set +e\n' + setup + '\ntrue')
+        self.assertEqual(len(missing), 3)
+        self.assertEqual(subprocess.run(['bash', '-n', '-c', script]).returncode, 0)
+        self.assertEqual(runtime.base_setup(setup, ['svc/app/new.py']), (setup, []))
+
+    def test_a_failed_step_is_summarised_by_the_end_of_its_output(self):
+        error = runtime.ExecutionError('실행 실패: 013.log — 계획 setup\n' + ' + pkg==1.0\n' * 400 +
+                                       "cp: cannot stat 'svc/sandbox/constraints.txt': No such file or directory\n")
+        line = runtime.brief(error, 120)
+        self.assertNotIn('\n', line)
+        self.assertTrue(line.startswith('실행 실패: 013.log — 계획 setup — '))
+        self.assertTrue(line.endswith('No such file or directory'))
+        self.assertEqual(runtime.brief('시간 초과: 003.log (900s)'), '시간 초과: 003.log (900s)')
+
     def _collect(self, base_fails, merge_base='base0'):
         plan = dict(copy.deepcopy(PLAN), visualApplicable=False,
                     tests=[{'name': 'unit', 'command': 'npm test'},
