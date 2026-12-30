@@ -874,6 +874,10 @@ def _process_pr(pr, cfg, state, force, mcp, force_size, rejudge, full, *, result
                                         requested_at=result["requestedAt"]):
         return dict(result, skipped="이미 리뷰함")
 
+    if not force:
+        wait = _hours_wait(cfg)
+        if wait:
+            return dict(result, skipped=wait)
     reason = _quota_wait(cfg)
     if reason:
         return dict(result, event="PENDING", pending=True, deferred=True, posted=False,
@@ -2023,6 +2027,47 @@ def cmd_cap(args, cfg):
     return 0
 
 
+def cmd_hours(args, cfg):
+    if args.window is None:
+        if args.days is not None:
+            raise SystemExit('요일을 바꾸려면 시작·종료 시각도 지정하세요.')
+        try:
+            window = cfg_mod.review_hours(cfg)
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        print(cfg_mod.hours_label(window))
+        print(cfg_mod.hours_wait(cfg) or '현재 자동 리뷰 허용 시간입니다.')
+        return 0
+    raw = cfg_mod.load_raw(args.config)
+    limits = raw.setdefault('limits', {})
+    if args.window == 'off':
+        if args.days is not None:
+            raise SystemExit('off와 --days를 함께 쓸 수 없습니다.')
+        limits.pop('reviewHours', None)
+        window = None
+    else:
+        start, _, end = args.window.partition('-')
+        if args.days is not None and not re.fullmatch('[1-7](,[1-7])*', args.days):
+            raise SystemExit('--days는 월(1)~일(7)을 쉼표로 구분하세요.')
+        limits['reviewHours'] = dict(start=start, end=end)
+        if args.days:
+            limits['reviewHours']['days'] = list(map(int, args.days.split(',')))
+        try:
+            window = cfg_mod.review_hours(raw)
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        limits['reviewHours'] = window
+    cfg_mod.save_raw(raw, args.config)
+    print('자동 리뷰: ' + cfg_mod.hours_label(window))
+    return 0
+
+
+def _hours_wait(cfg):
+    # A busy tick can span several PRs. Respect edits before starting the next one.
+    path = cfg.get('_config_path')
+    return cfg_mod.hours_wait(cfg_mod.load(path) if path else cfg)
+
+
 def _quota_wait(cfg):
     review = cfg.get('review') or {}
     if review.get('profile') == 'pro' and review.get('usageSnapshots'):
@@ -2044,6 +2089,12 @@ def cmd_tick(args, cfg):
         return 0
     if store.is_paused():
         _log("일시정지 상태입니다 (state/PAUSED). `review-bot resume` 으로 해제하세요.")
+        return 0
+    wait = _hours_wait(cfg)
+    if wait:
+        _log(wait)
+        if queue_mod.pending() and not _quota_wait(cfg):
+            _drain_released(cfg)
         return 0
     if _quota_wait(cfg):
         return 0
@@ -2269,6 +2320,10 @@ def _tick(cfg):
     queued_done = []
     for pr in targets:
         queued_done += _drain_queue(cfg, state, shared)
+        wait = _hours_wait(cfg)
+        if wait:
+            _log(wait)
+            break
         if _quota_wait(cfg):
             break
         if updates.pending():
@@ -2722,6 +2777,8 @@ def _config_info(cfg):
         "autonomous": bool(pcfg.get("autonomous", True)),
         "maxPerTick": cfg["limits"].get("maxPerTick"),
         "intervalSec": _interval_sec(),
+        "reviewHours": cfg["limits"].get("reviewHours"),
+        "hoursWait": cfg_mod.hours_wait(cfg),
         # 봇이 리뷰어에게 실제로 주는 도구. 에이전트 정의의 tools 보다 이쪽이 세다.
         "botTools": [t for t in (reviewer.ALLOWED_TOOLS or "").split(",") if t],
         "agents": _agent_info(rcfg.get("agents") or [], rcfg.get("model")),
@@ -2929,6 +2986,10 @@ def cmd_status(args, cfg):
     print("감시 저장소: %s" % (", ".join(cfg.get("repos") or {}) or "(없음 — 아무것도 리뷰하지 않습니다)"))
     print("게시 모드: %s" % MODE_LABELS[cfg_mod.post_mode(cfg)])
     print("일시정지: %s" % ("예" if store.is_paused() else "아니오"))
+    try:
+        print("자동 리뷰 작업 시간: " + cfg_mod.hours_label(cfg_mod.review_hours(cfg)))
+    except ValueError as exc:
+        print("작업 시간 설정 오류: " + str(exc))
     state = store.load()
     prs = []
     for acct in groups:
@@ -3749,6 +3810,10 @@ def main():
     fg.add_argument("--reset", action="store_true",
                     help="처리 지문까지 지워 다시 리뷰하게 한다 (비용 발생)")
     fg.set_defaults(fn=cmd_forget)
+    hours = sub.add_parser("hours", help="자동 리뷰 작업 시간 조회·설정 (Mac 현지 시각)")
+    hours.add_argument("window", nargs="?", help="HH:MM-HH:MM 또는 off. 생략하면 조회")
+    hours.add_argument("--days", help="시작 요일: 월=1~일=7, 쉼표 구분. 생략하면 매일")
+    hours.set_defaults(fn=cmd_hours)
     iv = sub.add_parser("interval")
     iv.add_argument("minutes", nargs="?", type=float, help="틱 주기(분). 생략하면 조회")
     iv.set_defaults(fn=cmd_interval)

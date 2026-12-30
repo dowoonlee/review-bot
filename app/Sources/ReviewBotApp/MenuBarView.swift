@@ -44,6 +44,9 @@ struct MenuBarView: View {
                       systemImage: "pause.circle")
                     .f(.caption).foregroundStyle(.orange)
                 Text("\(p.at) 부터").f(.caption2).foregroundStyle(.secondary)
+            } else if store.outsideReviewHours {
+                Label("작업 시간 외", systemImage: "clock").f(.caption)
+                Text(store.reviewHours?.label ?? "").f(.caption2).foregroundStyle(.secondary)
             } else if let next = store.nextTick {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
                     let left = max(0, Int(next.timeIntervalSinceNow))
@@ -184,7 +187,7 @@ struct MenuBarView: View {
                 } label: {
                     Label("지금 틱", systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
                 }
-                .disabled(store.paused != nil || store.health == .running)
+                .disabled(store.paused != nil || store.health == .running || store.outsideReviewHours)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)

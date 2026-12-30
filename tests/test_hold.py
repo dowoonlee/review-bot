@@ -12,9 +12,15 @@ BOT = Path(__file__).resolve().parents[1] / 'review-bot'
 
 class HoldTests(unittest.TestCase):
     def test_tick_skips_only_the_held_pr(self):
+        self.assertEqual(self.drive([1]), [2])
+
+    def test_tick_does_not_start_another_pr_after_closing_time(self):
+        self.assertEqual(self.drive([], close_after_first=True), [1])
+
+    def drive(self, held, close_after_first=False):
         bot = runpy.run_path(str(BOT))
         cfg = copy.deepcopy(config.DEFAULTS)
-        cfg['repos'] = {'o/r': {'enabled': True, 'hold': [1]}}
+        cfg['repos'] = {'o/r': {'enabled': True, 'hold': held}}
         cfg['notify']['enabled'] = False
         prs = [{'repo': 'o/r', 'number': n, 'title': 't'} for n in (1, 2)]
         seen = []
@@ -24,6 +30,7 @@ class HoldTests(unittest.TestCase):
             return {'skipped': 'x'}
         g = bot['_tick'].__globals__
         with mock.patch.dict(g, {'_gc': lambda *_: None, '_log': lambda *_: None, 'process_pr': process,
+                                 '_hours_wait': lambda _: 'outside' if close_after_first and seen else '',
                                  '_connect_repomind': lambda _: (None, None), '_drain_queue': lambda *_: [],
                                  '_announce_skip': lambda *_: None}), \
                 mock.patch.object(g['drafts_mod'], 'reconcile', return_value=[]), \
@@ -37,6 +44,7 @@ class HoldTests(unittest.TestCase):
                 mock.patch.object(g['store'], 'pr_lock', return_value=mock.MagicMock(
                     __enter__=lambda _: True, __exit__=lambda *_: False)):
             self.assertEqual(bot['_tick'](cfg), 0)
-        self.assertEqual(seen, [2])
-        self.assertIn('보류', bot['hold_reason'](cfg, prs[0]))
+        if held:
+            self.assertIn('보류', bot['hold_reason'](cfg, prs[0]))
         self.assertIsNone(bot['hold_reason'](cfg, prs[1]))
+        return seen

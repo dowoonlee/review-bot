@@ -4,8 +4,10 @@
 dryRun 이 켜져 있어 게시도 하지 않는다. 설정 파일 없이 실행했을 때 사내 PR 에
 코멘트가 나가는 일이 없어야 한다.
 """
+from datetime import datetime
 import json
 import os
+import re
 
 from lib.paths import HOME
 
@@ -182,6 +184,7 @@ DEFAULTS = {
     "limits": {
         # 한 틱에 리뷰할 PR 최대 개수. 틱 시간과 사용량에 직결된다.
         "maxPerTick": 2,
+        "reviewHours": None,
     },
     "notify": {"enabled": True, "sound": "Glass"},
     "gc": {
@@ -282,6 +285,52 @@ def repo_entry(cfg, repo):
     if lp:
         entry["localPath"] = os.path.expanduser(lp)
     return entry
+
+
+def review_hours(cfg):
+    window = cfg.get('limits', {}).get('reviewHours')
+    if window is None:
+        return None
+    if not isinstance(window, dict):
+        raise ValueError('작업 시간은 start/end/days 설정이어야 합니다.')
+    start, end = window.get('start'), window.get('end')
+    if not all(isinstance(s, str) and re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', s)
+               for s in (start, end)) or start == end:
+        raise ValueError('시작과 종료는 서로 다른 HH:MM 형식의 시각이어야 합니다.')
+    days = window.get('days', list(range(1, 8)))
+    if not isinstance(days, list) or not days or not all(type(d) is int and 1 <= d <= 7 for d in days):
+        raise ValueError('작업 시작 요일은 월(1)~일(7) 중 하나 이상 선택하세요.')
+    return dict(start=start, end=end, days=sorted(set(days)))
+
+
+def hours_wait(cfg, now=None):
+    """Local wall time. An overnight interval belongs to the day it starts."""
+    try:
+        window = review_hours(cfg)
+    except ValueError as exc:
+        return '작업 시간 설정 오류 — ' + str(exc)
+    if not window:
+        return ''
+    now = now or datetime.now()
+    day, clock = now.isoweekday(), now.strftime('%H:%M')
+    start, end = window['start'], window['end']
+    if start < end:
+        inside = start <= clock < end
+    else:
+        inside = clock >= start or clock < end
+        if clock < end:
+            day = day - 1 or 7
+    if inside and day in window['days']:
+        return ''
+    return '자동 리뷰 작업 시간 밖 — ' + hours_label(window)
+
+
+def hours_label(window):
+    if not window:
+        return '시간 제한 없음'
+    days = '매일' if len(window['days']) == 7 else '·'.join('월화수목금토일'[d-1] for d in window['days'])
+    return '%s %s~%s%s (Mac 현지 시각)' % (
+        days, window['start'], '다음 날 ' if window['end'] < window['start'] else '', window['end'])
 
 
 def held(cfg, repo, number):

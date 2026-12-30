@@ -36,6 +36,12 @@ struct SettingsPaneView: View {
                 Divider()
                 posting
                 Divider()
+                section("자동 리뷰 작업 시간") {
+                    ReviewHoursEditor(saved: store.reviewHours, busy: store.busy != nil) { hours in
+                        Task { await store.setReviewHours(hours) }
+                    }
+                }
+                Divider()
                 InsightSettingsView()
                 Divider()
                 JevSettingsView()

@@ -86,6 +86,17 @@ class QueueCommandTests(QueueTests):
         self.assertEqual(self.reviewed, [])
         self.assertIn('대기열에 넣었습니다 — 1번째', self.logs[0])
 
+    def test_outside_hours_skips_tick_but_drains_direct_requests(self):
+        queue.add('o/r', 7, {'full': True})
+        with mock.patch.dict(self.globals, {'_hours_wait': lambda _: 'outside',
+                                            '_tick': lambda _: self.fail('automatic tick started')}), \
+                mock.patch.object(store, 'is_paused', return_value=False):
+            self.assertEqual(self.bot['cmd_tick'](None, CFG), 0)
+            with mock.patch('builtins.print'):
+                self.assertEqual(self.bot['cmd_review'](self.args(8), CFG), 0)
+        self.assertEqual([item[0] for item in self.reviewed], [7, 8])
+        self.assertFalse(queue.pending())
+
     def test_quota_preserves_requested_mode_until_a_fresh_tick(self):
         import json
         from datetime import datetime, timezone
@@ -96,7 +107,8 @@ class QueueCommandTests(QueueTests):
                                             takenAt=datetime.now(timezone.utc).isoformat())))
         snapshot(96)
         self.assertEqual(self.bot['cmd_review'](self.args(7, reassess=True), cfg), 0)
-        with mock.patch.dict(self.globals, {'_tick': lambda cfg: self.bot['_drain_queue'](cfg, {}, {})}):
+        with mock.patch.dict(self.globals, {'_hours_wait': lambda _: 'outside',
+                                            '_tick': lambda _: self.fail('automatic tick started')}):
             self.assertEqual(self.bot['cmd_tick'](None, cfg), 0)
             self.assertEqual(queue.first()['options'], {'reassess': True})
             self.assertFalse(self.reviewed)

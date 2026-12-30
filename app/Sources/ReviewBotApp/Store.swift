@@ -27,6 +27,8 @@ final class BotStore {
     var live: [LiveSession] = []
     var drafts: [DraftPayload] = []
     var postModeLocal: PostMode?
+    var reviewHours: ReviewHours?
+    var outsideReviewHours = false
     var current: CurrentRun?
     /// 봇이 바쁠 때 요청해 대기 중인 리뷰. 하던 PR 이 끝나면 앞에서부터 처리된다.
     var queue: [QueuedReview] = []
@@ -281,6 +283,9 @@ final class BotStore {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return }
         let post = obj["post"] as? [String: Any]
+        let limits = obj["limits"] as? [String: Any]
+        reviewHours = ReviewHours.read(limits?["reviewHours"])
+        outsideReviewHours = reviewHours?.allows(Date()) == false
         // dryRun 이 없으면 봇의 기본값(true)과 같게 본다.
         postModeLocal = PostMode.from(dryRun: (post?["dryRun"] as? Bool) ?? true,
                                       autoPost: post?["autoPost"] as? String)
@@ -615,6 +620,10 @@ final class BotStore {
     func setPostMode(_ mode: PostMode) async {
         guard mode != postMode else { return }
         await run(["mode", mode.rawValue], label: "\(mode.label)로 전환")
+    }
+
+    func setReviewHours(_ hours: ReviewHours?) async {
+        await run(hours?.arguments ?? ["hours", "off"], label: "자동 리뷰 작업 시간 변경")
     }
 
     func setInterval(minutes: Int) async {

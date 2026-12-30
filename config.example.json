@@ -73,7 +73,8 @@
     "judgeModel": "opus"
   },
   "limits": {
-    "maxPerTick": 2
+    "maxPerTick": 2,
+    "reviewHours": null
   },
   "repomind": {
     "enabled": false,

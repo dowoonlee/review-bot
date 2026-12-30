@@ -125,6 +125,10 @@ struct DashboardView: View {
             } else if let p = store.paused {
                 Text(p.reason.isEmpty ? "일시정지" : p.reason)
                     .f(.caption).foregroundStyle(.orange)
+            } else if store.outsideReviewHours, store.health != .running {
+                Label("작업 시간 외", systemImage: "clock")
+                    .f(.caption).foregroundStyle(.secondary)
+                    .help(store.reviewHours?.label ?? "")
             } else if let next = store.nextTick, store.health != .running {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
                     let left = max(0, Int(next.timeIntervalSinceNow))
@@ -162,7 +166,7 @@ struct DashboardView: View {
             } label: {
                 Label("지금 틱", systemImage: "arrow.clockwise")
             }
-            .disabled(store.paused != nil || store.health == .running)
+            .disabled(store.paused != nil || store.health == .running || store.outsideReviewHours)
             Button {
                 Task { await store.refreshStatus() }
             } label: {
