@@ -6,6 +6,12 @@ final class DraftGateTests: XCTestCase {
         try JSONDecoder().decode(CurrentRun.self, from: Data(#"{"repo":"\#(repo)","number":\#(number)}"#.utf8))
     }
 
+    func testReviewModeArguments() {
+        XCTAssertEqual(BotStore.ReviewMode.resume.options, ["--rejudge"])
+        XCTAssertEqual(BotStore.ReviewMode.reassess.options, ["--reassess"])
+        XCTAssertEqual(BotStore.ReviewMode.full.options, ["--full"])
+    }
+
     func testIdleBotLeavesDraftOpen() throws {
         XCTAssertFalse(DraftGate.blocked(busy: false, running: false, current: nil, repo: "o/r", number: 1))
         // 봇이 멈춘 뒤 남은 current.json 은 잠금 근거가 아니다.

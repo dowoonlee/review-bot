@@ -63,6 +63,8 @@ def clean_pr(repo, number, reset=False, preview=False):
     counts['home-tasks.json'] = sum(matches(row, repo, number) for row in (task_data.get('tasks') or {}).values())
     checkpoint_path = canonical(checkpoints._path(repo, number))
     checkpoint = read_json(checkpoint_path) or {}
+    progress = canonical(checkpoints.progress_path(repo, number))
+    selected.append((read_json(progress) or {}).get('payload') or {})
     selected.append(checkpoint)
     selected.append(checkpoint.get('payload') or {})
     drafts = canonical(store.DRAFTS)
@@ -72,6 +74,8 @@ def clean_pr(repo, number, reset=False, preview=False):
     if matches(draft, repo, number):
         paths.update((draft_path, draft_path.with_suffix('.md')))
         selected.append(draft)
+    if progress.exists():
+        paths.add(progress)
     if checkpoint_path.exists():
         paths.add(checkpoint_path)
     archive = drafts / 'archived'

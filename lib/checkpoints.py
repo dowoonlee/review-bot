@@ -35,7 +35,8 @@ def identity(meta, cfg, account):
         except (agents.AgentError, OSError):
             definitions[name] = None
     review_key = digest({'config': review_cfg, 'roles': definitions, 'repomind': cfg.get('repomind')},
-                        ('lib/reviewer.py', 'lib/batches.py', 'lib/agents.py', 'review-bot',
+                        ('lib/reviewer.py', 'lib/pro_review.py', 'lib/rereview.py', 'lib/impact.py', 'lib/exploration.py',
+                         'lib/batches.py', 'lib/agents.py', 'review-bot',
                          'prompts/review.md', 'prompts/verify.md'))
     # 새 커밋에서 이전 검토를 이어받아도 되는가. 봇 코드나 실행 방식(동시성·시간 제한)이
     # 바뀐 것은 이미 끝난 검토의 내용을 바꾸지 않으므로 넣지 않는다.
@@ -43,10 +44,12 @@ def identity(meta, cfg, account):
                        'roles': definitions, 'repomind': cfg.get('repomind')}, ('prompts/review.md',))
     entry = (cfg.get('repos') or {}).get(meta.get('_repo')) or {}
     runtime_cfg = config._merge(cfg.get('review', {}).get('runtime') or {}, entry.get('runtime') or {})
+    if review_cfg.get('profile') == 'pro':
+        runtime_cfg['impactReview'] = True
     runtime_cfg.pop('minFreeDiskGiB', None)  # Admission capacity does not change completed evidence.
     runtime_key = digest({'config': runtime_cfg,
                           'scope': {k: review_cfg.get(k) for k in ('includeExts', 'excludeGlobs')}},
-                         ('lib/runtime.py', 'lib/validation.py', 'lib/obligations.py', 'lib/images.py', 'lib/extensions.py',
+                         ('lib/runtime.py', 'lib/impact.py', 'lib/rereview.py', 'lib/validation.py', 'lib/obligations.py', 'lib/images.py', 'lib/extensions.py',
                           'lib/extension_runner/package.py', 'lib/extension_runner/browser.mjs', 'lib/dependencies.py', 'lib/vulnscan.py', 'lib/reviewer.py', 'review-bot',
                           'prompts/runtime.md'))
     post_cfg = {k: v for k, v in cfg.get('post', {}).items()
@@ -104,6 +107,8 @@ def review_context(checkpoint, expected):
         'head': identity.get('head'),
         'base': identity.get('base'),
         'summary': (payload.get('summary') or '')[:2600],
+        'priorFindings': [{k: str(f.get(k) or '')[:300] for k in ('path', 'line', 'title', 'severity')}
+                          for f in (payload.get('findings') or [])[:12]],
         'unresolvedChecks': [{
             'name': t.get('name'), 'status': t.get('status'),
             'detail': (t.get('diagnosis') or t.get('output') or '')[:1000],
@@ -126,6 +131,12 @@ def save(repo, number, value):
 
 def watching(cfg):
     result = []
+    for path in Path(store.STATE_DIR, 'checkpoints').glob('*.progress'):
+        try:
+            if time.time() - path.stat().st_mtime > 7 * 86400:
+                path.unlink(missing_ok=True)
+        except OSError:
+            continue
     for path in Path(store.STATE_DIR, 'checkpoints').glob('*.json'):
         try:
             data = json.loads(path.read_text())
@@ -169,3 +180,39 @@ def saved_judgment(checkpoint, key):
         verdict[field] = {int(k): v for k, v in (verdict.get(field) or {}).items()}
     verdict['cost_usd'] = 0
     return verdict
+
+
+def progress_path(repo, number):
+    # Deliberately outside the *.json CI watcher. A partial run can never be posted.
+    return _path(repo, number).with_suffix('.progress')
+
+
+def save_progress(repo, number, identity, requested_at, stage, files, payload):
+    path = progress_path(repo, number)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = dict(repo=repo, number=number, identity=identity, requestedAt=requested_at,
+                updated=time.time(), stage=stage, files=files, payload=payload)
+    tmp = path.with_suffix('.progress.tmp')
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+    tmp.replace(path)
+
+
+def latest_progress(repo, number, identity, requested_at):
+    """Only exact revisions and policy matches are reusable. Other heads supply notes."""
+    try:
+        item = json.loads(progress_path(repo, number).read_text(encoding='utf-8'))
+        old = item['identity']
+        if (item['repo'] != repo or item['number'] != number or not old.get('account')
+                or old['account'] != identity.get('account') or time.time() - item['updated'] > 7 * 86400
+                or item.get('stage') not in ('runtime', 'review', 'verify', 'judge')
+                or not isinstance(item.get('payload'), dict) or not item.get('files')):
+            return None
+        if old != identity or item.get('requestedAt') != requested_at or not old.get('head') or not old.get('base'):
+            return item
+        runtime = item['payload'].get('runtime') or {}
+        if runtime.get('sha') and runtime['sha'] != old['head']:
+            return item
+        item['_reuse'] = dict(review=item['stage'] == 'judge', runtime=bool(runtime), decision=False)
+        return item
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None

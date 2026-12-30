@@ -597,12 +597,18 @@ struct PendingDetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .confirmationDialog("이 PR 을 다시 리뷰할까요?", isPresented: $confirming) {
-            Button("재리뷰 실행", role: .destructive) {
-                Task { await store.review(pr.repo, pr.number) }
+            Button("완료한 검토에 이어서 실행") {
+                Task { await store.review(pr.repo, pr.number, mode: .resume) }
+            }
+            Button("근거를 유지하고 다시 판정 · 초안") {
+                Task { await store.review(pr.repo, pr.number, mode: .reassess) }
+            }
+            Button("처음부터 전체 리뷰", role: .destructive) {
+                Task { await store.review(pr.repo, pr.number, mode: .full) }
             }
             Button("취소", role: .cancel) {}
         } message: {
-            Text("리뷰어가 처음부터 다시 돌고, 게시 모드면 결과가 실제로 GitHub 에 올라갑니다."
+            Text("이어서 실행하면 같은 커밋에서 완료한 검토와 테스트를 재사용합니다. 다시 판정은 기존 초안을 새 판정으로 교체합니다. 나머지 두 방식은 게시 설정에 따라 GitHub에 올라갈 수 있습니다."
                  + (store.health == .running ? "\n\n봇이 다른 PR 을 보는 중이라 대기열에 들어가고, 하던 리뷰가 끝나면 이어서 시작합니다." : ""))
         }
     }
@@ -814,7 +820,7 @@ struct DraftDetailView: View {
         .confirmationDialog("게시 실패 — 새 커밋이 올라왔습니다", isPresented: staleAsked) {
             Button("새 커밋으로 다시 리뷰") {
                 store.stalePublishes.remove(publishKey)
-                Task { await store.review(draft.repo, draft.number, reuseEvidence: true) }
+                Task { await store.review(draft.repo, draft.number, mode: .resume) }
             }
             Button("나중에", role: .cancel) { store.stalePublishes.remove(publishKey) }
         } message: {
@@ -1030,13 +1036,18 @@ struct DraftDetailView: View {
             } label: { Label("PR 열기", systemImage: "arrow.up.forward.square") }
 
             Button {
-                Task { await store.review(draft.repo, draft.number, reuseEvidence: true) }
+                Task { await store.review(draft.repo, draft.number, mode: .resume) }
             } label: { Label(store.health == .running ? "다시 리뷰 예약" : "다시 리뷰", systemImage: "arrow.clockwise") }
                 // 봇이 다른 PR 을 보는 중이어도 요청할 수 있다 — 대기열에 들어간다.
                 .disabled(store.draftLocked(draft.repo, draft.number))
                 .help(draft.overridden != nil
                       ? "바꿔 둔 게시 방식(\(eventLabel(draft.event ?? "COMMENT")))으로 방향을 정한 채 다시 리뷰합니다"
                       : "같은 변경이면 완료된 검토와 통과 결과를 재사용하고, 실패하거나 남은 검증을 다시 확인합니다")
+            Button {
+                Task { await store.review(draft.repo, draft.number, mode: .reassess) }
+            } label: { Label("다시 판정", systemImage: "scale.3d") }
+            .disabled(store.draftLocked(draft.repo, draft.number) || draft.overridden != nil)
+            .help("기존 검토와 통과한 검증을 활용하고 결론은 새로 내려 초안을 교체합니다. 게시 방식 변경은 먼저 되돌려 주세요.")
             QueueBadge(repo: draft.repo, number: draft.number)
 
             // 읽어 보니 봇의 판정과 다르게 올리고 싶을 때 — 승인·코멘트·변경 요청 중

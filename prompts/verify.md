@@ -49,6 +49,11 @@ TRUE_POSITIVE 입니다.
 코드·사용자·운영에서 **지금 발생하는 구체적인 실패 경로**가 있어야 P1/P2입니다.
 - `concrete`: 발생 조건과 실제 잘못된 결과를 파일·라인으로 확인했습니다. 잘못된 운영 지침,
   API 계약 문서 때문에 실제 사용자가 실패하는 경로도 포함합니다.
+- `presentation`: 정상 결과는 그대로이고 영향이 비민감 안내 문구의 언어·표현·대상 독자에만
+  한정됩니다. 예를 들어 일반 사용자에게 개발자용 영문 안내가 보이지만 동작이나 판단에는
+  영향이 없는 경우입니다. 화면에 실제로 보인다는 사실만으로 concrete가 되지 않습니다.
+  잘못된 행동 유도, 성공·실패 오표시, 접근성·명시된 계약 위반, 민감 정보 노출, 권한·데이터
+  영향이 하나라도 확인되면 presentation이 아닌 concrete입니다. 표현 문제만 있으면 nit입니다.
 - `maintainability`: 설명 주석 삭제, 가독성, 장래 유지보수 우려뿐이며 현재 동작/계약의
   실패는 없습니다. 사실이어도 최대 nit(P3)입니다. 과거 버그 번호가 있다는 이유만으로
   P2로 올리지 마세요. 예: BIGINT 캐스트는 유지됐고 그 이유의 주석만 없어짐.
@@ -97,7 +102,7 @@ TRUE_POSITIVE 입니다.
   "confidence": 0,
   "reason": "결정적인 `파일:라인` 을 인용한 한국어 한두 문장",
   "severity": "blocking|suggestion|nit|altitude",
-  "impact": "concrete|maintainability|none"
+  "impact": "concrete|presentation|maintainability|none"
 }}
 ```
 

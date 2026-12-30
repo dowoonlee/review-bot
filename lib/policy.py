@@ -5,7 +5,15 @@ from lib import validation, extensions
 DISPOSITIONS = ('required', 'optional', 'uncertain')
 
 
+def presentation_only(finding):
+    verify = finding.get('_verify') or {}
+    return (finding.get('severity') == 'nit' and verify.get('impact') == 'presentation'
+            and verify.get('verdict') == 'TRUE_POSITIVE' and not verify.get('error'))
+
+
 def disposition(finding):
+    if presentation_only(finding):
+        return 'optional'
     value = finding.get('disposition')
     major = finding.get('severity') in ('blocking', 'suggestion')
     # A P1/P2 survives only with a present failure, which "optional" denies; calling it
@@ -57,6 +65,11 @@ def revive_verified_nits(findings, placements, drop_reasons):
     revived = []
     for index, finding in enumerate(findings):
         verify = finding.get('_verify') or {}
+        if presentation_only(finding):
+            if placements.get(index) != 'drop' or drop_reasons.get(index) not in DROP_REASONS:
+                placements[index] = 'body'
+                finding.update(disposition='optional', dispositionReason=verify.get('reason') or '표현에 한정된 선택 의견입니다.')
+            continue
         if (placements.get(index) != 'drop' or drop_reasons.get(index) in DROP_REASONS or
                 verify.get('verdict') != 'TRUE_POSITIVE' or verify.get('error') or
                 finding.get('severity') not in ('nit', 'altitude')):

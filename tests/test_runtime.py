@@ -24,6 +24,45 @@ GOOD = {'status': 'complete', 'testsApplicable': True, 'visualApplicable': True,
 
 
 class RejectedPlanTests(unittest.TestCase):
+    def test_same_revision_run_restores_inputs_not_success_or_old_model_cost(self):
+        from lib import validation
+        prior = dict(PLAN, setup='cat > probe.py <<EOF\nassert True\nEOF',
+                     tests=[dict(name='probe', command='python probe.py', id='probe')],
+                     _meta={'cost_usd': 42})
+        old = dict(GOOD, sha='abc', plan=prior,
+                   tests=[dict(prior['tests'][0], status='passed')])
+        saved = validation.carry(validation.carry(old))
+        meta = dict(META, _impactEnabled=True)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(reviewer, 'STATE_DIR', tmp), \
+                mock.patch.object(runtime, '_plan', side_effect=AssertionError('regenerated the plan')), \
+                mock.patch.object(runtime, '_provision', return_value={}) as provision, \
+                mock.patch.object(runtime.Container, 'close'), \
+                mock.patch.object(runtime, '_test', return_value=dict(prior['tests'][0], status='passed')) as run, \
+                mock.patch.object(runtime, '_screen') as screen:
+            result = runtime._collect_once(meta, [], tmp, {}, previous=saved)
+        self.assertEqual(provision.call_args.args[4]['setup'], prior['setup'])
+        self.assertEqual(run.call_args.args[1]['command'], 'python probe.py')
+        self.assertEqual(screen.call_args.args[2]['browser'], prior['browser'])
+        self.assertEqual(result['cost_usd'], 0)
+        self.assertTrue(runtime.approval_block(result))
+
+    def test_saved_plan_must_obey_current_runtime_requirements(self):
+        old = dict(PLAN, services=['host-docker'])
+        meta = dict(META, _impactEnabled=True)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(runtime, '_plan', return_value=copy.deepcopy(PLAN)) as planner:
+            plan, _, _ = runtime._checked_plan(meta, [], tmp, {}, [], {'replayPlan': old}, lambda _: None)
+        self.assertNotIn('host-docker', plan.get('services', []))
+        self.assertIn('postgres', planner.call_args.args[0]['_plan_feedback'])
+
+    def test_generated_harness_failure_cannot_become_a_baseline(self):
+        failed = dict(status='failed', failureKind='plan', command='pytest generated.py', name='generated')
+        evidence = dict(tests=[failed])
+        with mock.patch.object(runtime, '_merge_base', side_effect=AssertionError('not a product failure')):
+            runtime._baseline(META, PLAN, evidence, '.', {}, None, lambda _: None)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertTrue(runtime.approval_block(dict(GOOD, tests=[failed])))
+
     def test_generated_probe_is_removed_after_a_failed_test(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -448,7 +487,8 @@ class CollectionTests(unittest.TestCase):
             container.assert_not_called()
             self.assertTrue(runtime.approval_block(result))
             # A later status refresh cannot make the planner's false flag waive the requirement.
-            forged = dict(result, status='complete', limitations=[], tests=GOOD['tests'])
+            forged = dict(result, status='complete', limitations=[],
+                          tests=[dict(spec, status='passed') for spec in result['requirements']])
             self.assertIn('화면', runtime.approval_block(forged))
             self.assertFalse(runtime.approval_block(dict(forged, screenshots=['screen.png'],
                                                        visual={'status': 'passed', 'complete': True})))

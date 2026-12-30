@@ -56,7 +56,7 @@ from lib import usage
 from lib import reviewer
 from lib import runtime
 from lib import policy
-from lib import checkpoints
+from lib import checkpoints, pro_review, rereview, impact
 from lib import preflight
 from lib import cleanup
 from lib import resources
@@ -197,7 +197,8 @@ def _under_threshold(f, post_cfg):
         sev = "suggestion"
     f = dict(f, severity=sev)
     return (SEV[sev] < SEV.get(post_cfg.get("minSeverity") or "nit", 1)
-            and not policy.verified_design_note(f) and not policy.downgraded_by_verification(f))
+            and not policy.verified_design_note(f) and not policy.downgraded_by_verification(f)
+            and not policy.presentation_only(f))
 
 
 def _validate(findings, files_by_path, post_cfg):
@@ -231,7 +232,7 @@ def _validate(findings, files_by_path, post_cfg):
             demoted.append(f)
             continue
 
-        key = (path, line, title[:60])
+        key = (path, line, title[:60], (f.get('_verify') or {}).get('claimKey'))
         if key in seen:
             continue
         seen.add(key)
@@ -298,6 +299,11 @@ def _summary_body(payload, inline, demoted, verdict=None, note=None):
     # 판정은 GitHub 이 리뷰 이벤트로 이미 보여 준다. 본문은 내용부터 시작한다.
     parts = [MARKER]
     parts.append("**총 %d건 (%s)**" % (len(everything), tally or "지적 없음"))
+    focus = (payload.get('coverage') or {}).get('focus')
+    if focus:
+        parts += ["", "재리뷰에서 직전 검토 이후 변경된 파일 %d개를 포함해 %d개를 다시 검토했습니다. "
+                  "기존 호출부·소비처 대조 %d건, 이전 검토 유지 %d개 파일입니다." %
+                  (len(focus['changed']), len(focus['reviewed']), len(focus['impactChecks']), len(focus['carried']))]
     if note:
         # 같은 PR 에 리뷰가 또 올라오는 이유를 작성자가 첫 줄에서 알 수 있어야 한다.
         parts += ["", "> ℹ️ %s" % note]
@@ -394,6 +400,16 @@ def _summary_body(payload, inline, demoted, verdict=None, note=None):
     if payload.get("runtime", {}).get("status") not in (None, "disabled"):
         evidence = payload["runtime"]
         parts.append("head `%s`의 워크트리 코드와 격리 실행 결과를 확인했습니다." % evidence.get("sha", "?"))
+        if evidence.get("impactRequirements"):
+            parts.append("- 기존 기능 회귀 검증")
+            for row, status in impact.outcomes(evidence):
+                parts.append("  - %s · %s → %s · %s" %
+                             (status, row["source"], row["path"], row["behavior"][:180]))
+                proof = (evidence.get('impactProofs') or {}).get(row['id']) or {}
+                if status == '통과':
+                    parts.append("    - 검증 케이스: %s · %s" % (proof['case'], proof['reason'][:240]))
+                elif status == '미확인':
+                    parts.append("    - " + (proof.get('reason') or '실행 케이스 또는 단언 근거 부족')[:240])
         scoped = runtime.scoped_baselines(evidence.get("tests") or [])
         for test in evidence.get("tests") or []:
             label = test["status"]
@@ -741,9 +757,24 @@ def _current_post_mode(cfg):
 
 
 def process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge=False, full=False):
-    usage.begin(pr["repo"], pr["number"])
+    usage.begin(pr["repo"], pr["number"], cfg.get("review", {}).get("profile", "standard"))
+    result = {"repo": pr["repo"], "number": pr["number"], "title": pr.get("title") or ""}
     try:
-        return _process_pr(pr, cfg, state, force, mcp, force_size, rejudge, full)
+        return _process_pr(pr, cfg, state, force, mcp, force_size, rejudge, full, result=result)
+    except usage.BudgetExceeded as exc:
+        # Concurrent calls may have finished while the executor closed.
+        try:
+            usage.check_budget()
+        except usage.BudgetExceeded as final:
+            exc = final
+        reason = str(exc)
+        _log("  검토 예산 보류 — " + reason)
+        decision = dict(finalEvent='PENDING', summary=reason, reasons=[
+            dict(code='TOKEN_BUDGET', source='usage', message=reason,
+                 consumed=exc.consumed, limit=exc.limit, unmetered=exc.unmetered,
+                 base=result['baseSha'], account=result['account'])])
+        return dict(result, event='PENDING', decision=decision, reason=reason,
+                    pending=True, posted=False, deferred=True)
     finally:
         store.clear_current()
         try:
@@ -757,12 +788,12 @@ def process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge=
             _log("  이전 실행 증거 정리 실패 — 다음 틱에서 다시 봅니다: %s" % e)
 
 
-def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge=False, full=False):
+def _process_pr(pr, cfg, state, force, mcp, force_size, rejudge, full, *, result):
     """PR 하나를 리뷰하고 게시까지. 결과 dict 를 돌려준다."""
     repo, number = pr["repo"], pr["number"]
+    cfg = pro_review.configure(cfg)
     rcfg, pcfg = cfg["review"], cfg["post"]
-    result = {"repo": repo, "number": number, "title": pr.get("title") or ""}
-
+    pro = rcfg.get("profile") == "pro"
     entry = cfg_mod.repo_entry(cfg, repo)
     if not entry:
         return dict(result, skipped="화이트리스트에 없는 저장소")
@@ -807,29 +838,47 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
     except OSError as e:
         _log("  리뷰 요청 기록 실패: %s" % e)
     identity = checkpoints.identity(meta, cfg, me)
-    basis = incremental.basis(checkpoints.load(repo, number), identity)
-    if force:
-        prior = checkpoints.review_context(checkpoints.load(repo, number), identity)
-        draft = drafts_mod.read_pending(repo, number)
+    last = checkpoints.load(repo, number)
+    # Pro requires ancestry and consumer evidence; never fall back to an unchecked delta.
+    basis = None if pro else incremental.basis(last, identity)
+    partial = checkpoints.latest_progress(repo, number, identity, result["requestedAt"]) if pro else None
+    if partial and (last or {}).get('updated', 0) >= partial['updated']:
+        partial = None
+    if force or (pro and (partial or last)):
+        prior = checkpoints.review_context(partial or last, identity)
+        if partial and prior and not prior['priorFindings'] and not prior['summary']:
+            completed = checkpoints.review_context(last, identity)
+            if completed:
+                prior['earlierReview'] = {k: completed[k] for k in ('head', 'summary', 'priorFindings')}
+        draft = drafts_mod.read_pending(repo, number) if force and not pr.get("_freshDecision") else {}
         if draft.get('account') == me and draft.get('sha') and draft.get('reason'):
             prior = dict(prior or {}, draftHead=draft['sha'], draftEvent=draft.get('event'),
                          draftReason=draft['reason'][:1200])
         if prior:
             meta['_previous_review'] = prior
     cached = checkpoints.load(repo, number, identity) if (rejudge or pr.get('_rejudge')) else None
+    if partial and partial.get('_reuse') and not pr.get('_rejudge') and (rejudge or not force):
+        cached = partial
+        _log("  중단된 리뷰 이어서 실행 — %s 단계까지 저장됨" % partial['stage'])
     if pr.get('_rejudge') and not cached:
         checkpoints.stop(repo, number)
         return dict(result, skipped="base/head 또는 정책 변경 — 새 리뷰 요청에서 다시 검토")
     if (cached and result['requestedAt'] and cached.get('requestedAt')
             and result['requestedAt'] != cached['requestedAt']):
         cached = None
-    if cached and not force and checkpoints.unchanged_wait(cached, gh.ci_evidence(meta)):
+    if cached and not cached.get('stage') and not force and checkpoints.unchanged_wait(cached, gh.ci_evidence(meta)):
         return dict(result, skipped="검증 대기 — CI 상태 변화 없음")
-    if not force and not cached and store.already_done(state, repo, number, sha,
+    if not force and (not cached or cached.get("stage")) and store.already_done(state, repo, number, sha,
                                         rcfg.get("rereviewOnNewCommits", True),
                                         _current_post_mode(cfg) != "auto",
                                         requested_at=result["requestedAt"]):
         return dict(result, skipped="이미 리뷰함")
+
+    if pro and rcfg.get("usageSnapshots"):
+        reason = pro_review.quota_reason(rcfg["usageSnapshots"])
+        if reason:
+            _log("  " + reason)
+            return dict(result, event="PENDING", pending=True, deferred=True, posted=False, reason=reason)
 
     all_files = gh.pr_files(repo, number, account=acct)
     if meta.get("changedFiles") is not None and len(all_files) != meta["changedFiles"]:
@@ -856,6 +905,13 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
     if over and force_size:
         _log("  상한 초과(%s) — --force-size 로 그대로 진행합니다" % " · ".join(over))
 
+    if pro:
+        budget = pro_review.token_budget(files, rcfg.get('tokenBudget'))
+        result['baseSha'] = meta.get('baseRefOid')
+        hold = store.budget_hold(state, repo, number, sha, result['baseSha'], me, result['requestedAt'], budget)
+        if hold and not force:
+            return dict(result, skipped=hold)
+        usage.set_budget(budget)
     meta["_ci"] = gh.ci_state(meta)
     meta["_ci_evidence"] = gh.ci_evidence(meta)
 
@@ -866,16 +922,29 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
     # 봇 코드가 바뀌어 이전 실행 결과를 못 쓰더라도, 이 PR 이 증명해야 할 필수 검증은
     # 그대로다. 그것까지 버리면 새 계획이 범위를 줄여도 아무도 모른 채 승인된다.
     obligations = saved_runtime if reuse_runtime else checkpoints.obligations(repo, number, identity)
-    retry_failed = rejudge and any(t.get('status') == 'failed'
+    resuming = bool(cached and cached.get('stage'))
+    retry_failed = (rejudge or resuming) and any(t.get('status') == 'failed'
                                    for t in (saved_runtime or {}).get('tests', []))
     if retry_failed:
         obligations = dict(saved_runtime, tests=[
             t for t in saved_runtime['tests']
             if t.get('status') != 'failed' or validation.failure_kind(t) != 'test'])
     execution_ready = bool(saved_runtime) and not runtime.approval_block(saved_runtime) and not retry_failed
-    needs_execution = not execution_ready and (not cached or rejudge or not reuse_runtime)
+    needs_execution = not execution_ready and (not cached or rejudge or resuming or not reuse_runtime)
     result['cache'] = {'review': False, 'runtime': execution_ready, 'decision': False}
     runtime_ran = False
+    runtime_cfg = cfg_mod._merge(rcfg.get('runtime') or {}, entry.get('runtime') or {})
+    impact_enabled = pro and runtime_cfg.get('enabled', True)
+    if impact_enabled:
+        meta['_impactEnabled'] = True
+
+    def remember(stage, data):
+        if pro:
+            try:
+                checkpoints.save_progress(repo, number, identity, result['requestedAt'], stage, files, data)
+            except OSError as exc:
+                raise reviewer.ReviewError('검토 중간 결과를 저장하지 못했습니다: %s' % exc) from exc
+
     if needs_execution:
         environment = preflight.check(
             cfg_mod._merge(rcfg.get('runtime') or {}, entry.get('runtime') or {}), store.STATE_DIR)
@@ -920,8 +989,14 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                 wt, wsha, base, ref = worktree.prepare(repo, number, entry.get('localPath'), env=genv)
                 if wsha != sha:
                     raise reviewer.ReviewError("재검증 준비 중 head가 바뀌었습니다")
+                if impact_enabled:
+                    try:
+                        meta['_impact'] = impact.merge(
+                            impact.discover(files, base, sha, None), impact.additions(payload, files, wt))
+                    except (ValueError, OSError) as exc:
+                        raise reviewer.ReviewError('기존 회귀 검증 대상 확인 실패: %s' % exc) from exc
                 payload['runtime'] = runtime.collect(
-                    meta, files, wt, cfg_mod._merge(rcfg.get('runtime') or {}, entry.get('runtime') or {}),
+                    meta, files, wt, runtime_cfg,
                     progress=lambda message: _log('  ' + message), env=genv,
                     previous=obligations)
                 runtime_ran = True
@@ -981,13 +1056,26 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                 _log("  " + message)
                 store.update_current(phase=message)
 
+            focus = None
+            if (pro and not full and rcfg.get('incremental', True) and (not force or rejudge)
+                    and not (reuse_review or pr.get('_rejudge') or pr.get('_intent'))):
+                prior_full = partial if partial and partial['stage'] == 'judge' else last
+                focus = rereview.plan(base, prior_full, identity, files, rcfg)
+                if focus:
+                    _log("  재리뷰 — 새 변경 %d개 · 전체 PR 중 집중 검토 %d/%d개 · 기존 호출부 대조" %
+                         (len(focus['changed']), len(focus['reviewed']), len(files)))
+            if impact_enabled:
+                meta['_impact'] = impact.discover(files, base, sha, focus)
+                _log("  실행 전 영향 분석 — 기존 호출부·소비처 후보 %d건" % len(meta['_impact']))
             if needs_execution:
                 meta['_runtime'] = runtime.collect(
-                    meta, files, wt, cfg_mod._merge(rcfg.get('runtime') or {}, entry.get('runtime') or {}),
+                    meta, files, wt, runtime_cfg,
                     progress=runtime_progress, env=genv, previous=obligations)
                 runtime_ran = True
             else:
                 meta['_runtime'] = saved_runtime
+            if not resuming:
+                remember('runtime', {'runtime': meta['_runtime']})
             # CI may finish while the isolated execution is running.
             refreshed = gh.pr_meta(repo, number, account=acct)
             if refreshed.get("headRefOid") != sha or refreshed.get("baseRefOid") != meta.get("baseRefOid"):
@@ -995,17 +1083,38 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                                               cost=meta["_runtime"].get("cost_usd"))
             meta["_ci"] = gh.ci_state(refreshed)
             meta["_ci_evidence"] = gh.ci_evidence(refreshed)
+            # Batch tags are positional. A changed plan invalidates even an identical tag.
+            prior_tasks = cached["payload"].get("_tasks") if reuse_review else None
+            answers = {}
+            if resuming and cached.get('stage') in ('review', 'verify'):
+                saved = cached['payload']
+                if cached['files'] == files and saved.get('_focusKey') == checkpoints.digest(focus):
+                    prior_tasks = saved.get('_tasks')
+                    result['cache']['tasks'] = len(prior_tasks or {})
+                    answers = saved.get('_verifiedAnswers') or {}
+                    _log("  완료한 검토 %d건과 반증 근거 %d건을 대조합니다" %
+                         (len(prior_tasks or {}), len(answers)))
+
+            def save_tasks(completed, current_focus):
+                remember('review', {'runtime': meta['_runtime'], '_tasks': completed,
+                                    '_focusKey': checkpoints.digest(current_focus),
+                                    '_verifiedAnswers': answers,
+                                    'findings': [f for t in completed.values() for f in t.get('findings', [])]})
+            review_options = {'task_saved': save_tasks} if pro else {}
             try:
                 payload = reviewer.review(meta, files, rcfg["agents"], cwd=wt,
+                                          **review_options, **({"focus": focus} if focus else {}),
                                           model=rcfg.get("model"),
                                           max_turns=rcfg.get("maxTurns", 0),
                                           timeout=rcfg.get("timeoutSec") or 3600,
                                           parallel=rcfg.get("parallel", True), ctx=ctx,
                                           mcp=mcp, batching=rcfg, progress=progress,
-                                          previous_tasks=cached["payload"].get("_tasks") if reuse_review else None,
-                                          delta=delta,
+                                          previous_tasks=prior_tasks, delta=delta,
                                           diff_cap=reviewer.diff_char_cap(
                                               rcfg.get("maxDiffLines")))
+                if focus and not payload["coverage"].get("focus"):
+                    _log("  재리뷰 영향 근거 부족 — 전체 검토로 전환")
+                    focus = None
                 # 후속 지점 — 판정 단계는 빠진 관점을 메울 수 없고, 워크트리를 치우면
                 # 다시 읽을 코드도 없다. 그래서 범위 확인·반증에 들어가기 전에 본다.
                 if rcfg.get("followUp", True):
@@ -1014,6 +1123,7 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                         max_turns=rcfg.get("maxTurns", 0), timeout=rcfg.get("timeoutSec") or 3600,
                         parallel=rcfg.get("parallel", True), ctx=ctx, mcp=mcp, batching=rcfg,
                         progress=progress, previous_tasks=tasks, delta=delta,
+                        **review_options, **({"focus": focus} if focus else {}),
                         diff_cap=reviewer.diff_char_cap(rcfg.get("maxDiffLines"))))
                     if record:
                         followups.append(record)
@@ -1037,6 +1147,10 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
             result["runtime"] = meta["_runtime"]
             result["ci_evidence"] = meta["_ci_evidence"]
             result["review_execution"] = dict(payload.get("_meta") or {})
+            if pro:
+                payload['_focusKey'] = checkpoints.digest(focus)
+                payload['_verifiedAnswers'] = answers
+                remember('review', payload)
             # 반증 — 워크트리가 살아 있는 이 안에서만 가능하다. 판정 단계는 코드를
             # 볼 수 없으므로 근거의 문체로만 판단한다. 여기서는 코드를 다시 읽는다.
             # 범위 — 반증보다 먼저다. diff 밖의 지적은 검증할 가치도 비용도 없다.
@@ -1052,6 +1166,10 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                                                  f.get("_why") or "diff 밖"))
             vcfg = rcfg.get("verify") or {}
             verify_rows = []
+            verification_options = {}
+            if pro:
+                verification_options = dict(batch_size=vcfg["batchSize"], evidence=answers,
+                                            on_verified=lambda: remember('verify', payload))
             if vcfg.get("enabled", True) and payload.get("findings"):
                 try:
                     kept, rejected, vcost = reviewer.verify(
@@ -1060,7 +1178,7 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                         timeout=vcfg.get("timeoutSec") or 300,
                         max_turns=vcfg.get("maxTurns", 15),
                         workers=vcfg.get("workers", 4),
-                        patches={p: e["patch"] for p, e in files_by_path.items()})
+                        patches={p: e["patch"] for p, e in files_by_path.items()}, **verification_options)
                 except (reviewer.ReviewError, OSError) as e:
                     # 검증이 통째로 실패하면 검증 이전 상태로 돌아간다 — 리뷰를
                     # 버리지는 않는다.
@@ -1071,7 +1189,7 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                             pending, meta, cwd=wt, model=vcfg.get("model") or "haiku",
                             timeout=vcfg.get("timeoutSec") or 300, max_turns=vcfg.get("maxTurns", 15),
                             workers=vcfg.get("workers", 4),
-                            patches={p: e["patch"] for p, e in files_by_path.items()}))
+                            patches={p: e["patch"] for p, e in files_by_path.items()}, **verification_options))
                         if record:
                             followups.append(record)
                             rejected = rejected + refuted
@@ -1079,6 +1197,11 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                             _log("  후속 반증 — 확인 없이 남은 지적 %d건 재반증 · %d건 확인%s" % (
                                 record["findings"], record["resolved"],
                                 " (%s)" % record["reason"][:80] if record.get("reason") else ""))
+                    duplicates = []
+                    if pro:
+                        kept, duplicates = reviewer.consolidate_verified(kept)
+                        if duplicates:
+                            _log("  같은 원인·결과로 확인한 중복 지적 %d건 통합" % len(duplicates))
                     payload["findings"] = kept
                     payload["_meta"]["cost_usd"] = round(
                         (payload["_meta"].get("cost_usd") or 0) + vcost, 4)
@@ -1086,7 +1209,9 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                                           "cost_usd": vcost}
                     for i, f in enumerate(kept):
                         f["_vid"] = i          # _validate 의 사본에도 딸려 간다
-                    verify_rows = list(kept) + [dict(f, _fate="rejected")
+                    if duplicates:
+                        result["verified"]["duplicates"] = len(duplicates)
+                    verify_rows = list(kept) + duplicates + [dict(f, _fate="rejected")
                                                 for f in rejected]
                     _log("  반증 %d건 통과 · %d건 반증됨" % (len(kept), len(rejected)))
                     for f in rejected:
@@ -1094,6 +1219,33 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                         _log("    반증됨 (진짜일 가능성 %s/100) %s — %s"
                              % (v.get("confidence", "?"),
                                 (f.get("title") or "")[:50], (v.get("reason") or "")[:90]))
+            remember('verify', payload)
+            if impact_enabled and not payload.get('errors'):
+                try:
+                    additional = impact.additions(payload, files, wt)
+                except (ValueError, OSError) as exc:
+                    raise reviewer.ReviewError('추가 회귀 검증을 확인할 수 없습니다: %s' % exc) from exc
+                previous = payload['runtime']
+                known = {r['id'] for r in impact.retained(previous) if not r['candidate']}
+                new = [r for r in additional if r['id'] not in known]
+                if new:
+                    latest = gh.pr_meta(repo, number, account=acct)
+                    if latest.get('headRefOid') != sha or latest.get('baseRefOid') != meta.get('baseRefOid'):
+                        raise reviewer.HeadMovedError('후속 검증 전 base/head 변경 — 다시 검토합니다.')
+                    meta['_impact'] = impact.merge(impact.retained(previous), new)
+                    runtime_progress('추가로 확인한 기존 기능 %d건 회귀 검증' % len(new))
+                    # Preserve all original checks. Only the runtime planner supplies executable commands.
+                    follow = runtime.collect(dict(meta, _impactFollowUp=new), files, wt, runtime_cfg,
+                                             progress=runtime_progress, env=genv, previous=previous)
+                    follow['impactRequirements'] = impact.merge(follow.get('impactRequirements'), meta['_impact'])
+                    followups.append({'kind': 'impact', 'added': len(new),
+                                      'missing': len(impact.missing(follow)),
+                                      'cost_usd': follow.get('cost_usd', 0)})
+                    payload['_meta']['cost_usd'] = round((payload['_meta'].get('cost_usd') or 0)
+                                                         + (follow.get('cost_usd') or 0), 4)
+                    payload['runtime'] = meta['_runtime'] = result['runtime'] = follow
+                    result['cache']['runtime'] = False
+                    remember('verify', payload)
             ok = True
         finally:
             if wt and base:
@@ -1115,6 +1267,13 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
         result["agent_errors"] = payload["errors"]
         for e in payload["errors"]:
             _log("  에이전트 실패: %s" % e[:150])
+    if pro:
+        usage.check_budget()
+        incomplete = (payload.get("errors") or not payload.get("coverage")
+                      or any(not (f.get("_verify") or {}).get("verdict") or f["_verify"].get("error")
+                             for f in payload.get("findings", [])))
+        if incomplete:
+            raise reviewer.ReviewError("Pro 검토 또는 반증 미완료 — 게시 보류", cost=result["cost_usd"] or 0)
     inline, demoted = _validate(payload.get("findings") or [], files_by_path, pcfg)
     # 문턱에서 빠진 지적은 버려진 것도 게시된 것도 아니라 어디에도 세어지지 않았다.
     # 초안만 보면 리뷰어가 낸 지적이 그것뿐인 것처럼 보인다 (#10127).
@@ -1134,13 +1293,21 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                 'waitingSince': (cached or {}).get('waitingSince', time.time())}
     if basis and not incremental.complete(payload):
         snapshot['basis'] = basis     # 이번 검토가 덜 끝났으면 다음 커밋은 마지막 완전한 리뷰에서 잇는다
+    if pro and not policy.coverage_block(payload):
+        remember('judge', payload)
+        # Avoid spending on an obsolete decision, including in draft mode.
+        current_head = gh.pr_meta(repo, number, account=acct)
+        if (current_head.get('headRefOid') != sha
+                or current_head.get('baseRefOid') != meta.get('baseRefOid')):
+            raise reviewer.HeadMovedError('코드 검토 중 base/head 변경 — 이전 근거를 저장하고 판정을 중단합니다.',
+                                          cost=result['cost_usd'])
     # 판정 — 리뷰어들의 결과를 놓고 event 와 지적별 게시 형태를 정한다.
     candidates = inline + demoted          # 이 순서가 판정에 넘기는 id 다
     verdict = {"event": "COMMENT", "reason": "", "guard": "", "placements": {}}
     judgment_key = checkpoints.judgment_key(identity, payload, candidates, meta['_ci_evidence'])
     intent = pr.get("_intent")
     # 사람이 정한 방향이 있으면 그 방향을 모른 채 내린 예전 판정은 다시 쓰지 않는다.
-    saved_verdict = None if intent else checkpoints.saved_judgment(cached, judgment_key)
+    saved_verdict = None if intent or pr.get("_freshDecision") else checkpoints.saved_judgment(cached, judgment_key)
     if saved_verdict and pcfg.get('autonomous', True):
         verdict.update(saved_verdict)
         result['cache']['decision'] = True
@@ -1157,6 +1324,8 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
             verdict["guard"] = "판정 단계가 실패해 COMMENT 로 게시합니다."
             verdict["failed"] = True
             result["cost_usd"] = (result.get("cost_usd") or 0) + (e.cost or 0)
+    if pro:
+        usage.check_budget()
     if pcfg.get('autonomous', True) and not verdict.get('failed') and not intent:
         snapshot['judgment'] = {'key': judgment_key, 'verdict': json.loads(json.dumps(verdict))}
     judge_event = verdict["event"] if pcfg.get("autonomous", True) and not verdict.get("failed") else None
@@ -1169,6 +1338,8 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
     verdict["placements"] = placements
     payload["artifactEvidence"] = verdict.get("artifactEvidence") or {}
     payload["coverageExceptions"] = verdict.get("coverageExceptions") or {}
+    if (pro or pr.get("_freshDecision")) and (verdict.get("failed") or policy.coverage_block(payload)):
+        raise reviewer.ReviewError("판정 또는 검토 범위 미완료 — 게시 보류", cost=result["cost_usd"] or 0)
     inline, demoted, dropped = _apply_placements(candidates, inline,
                                                  verdict.get("placements") or {})
     verdict["event"], guard = _guard_event(verdict["event"], inline + demoted,
@@ -1205,11 +1376,16 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
 
     # 사람이 방향을 정한 재리뷰는 CI 를 기다리지 않는다 — 기다렸다 틱이 재판정하면
     # 그 방향을 모른 채 판정한다. 초안으로 남으니 게시는 어차피 사람이 누른다.
-    waiting = (not intent and meta.get('_ci') == 'pending' and verdict['event'] == 'COMMENT'
+    waiting = (not intent and not pr.get('_freshDecision') and meta.get('_ci') == 'pending' and verdict['event'] == 'COMMENT'
                and not any(policy.disposition(f) == 'required' for f in inline + demoted)
                and time.time() - snapshot['waitingSince'] < 86400)
-    snapshot.update(waiting=waiting, watchCI=meta.get('_ci') in ('pending', 'failure'))
+    snapshot.update(waiting=waiting, watchCI=not pr.get('_freshDecision') and meta.get('_ci') in ('pending', 'failure'))
     checkpoints.save(repo, number, snapshot)
+    if pro:
+        try:
+            checkpoints.progress_path(repo, number).unlink(missing_ok=True)
+        except OSError as exc:
+            _log('완료된 검토의 중간 파일 정리 실패: %s' % exc)
     record_decision("PENDING" if waiting else verdict["event"], meta.get("_ci"))
     if waiting:
         _log("  검증 대기 — CI 완료 후 저장된 검토로 재판정합니다")
@@ -1258,7 +1434,7 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
     # 나간다는 것을 게시 확인 창에서 한 번 더 보게 한다. "변경 요청만 게시" 모드에서는
     # 변경 요청이 아닌 판정(승인·코멘트)도 초안으로 남긴다.
     mode = _current_post_mode(cfg)
-    as_draft = mode == "draft" or intent or (mode == "changes" and verdict["event"] != "REQUEST_CHANGES")
+    as_draft = mode == "draft" or pr.get("_freshDecision") or intent or (mode == "changes" and verdict["event"] != "REQUEST_CHANGES")
     if not as_draft:
         # 내 PENDING 리뷰가 남아 있으면 무엇을 보내도 422 다. 요약 코멘트로 내려가면
         # 판정이 PR 에 반영되지 않은 채 "게시함" 으로 기록되므로, 초안으로 남기고 알린다.
@@ -1271,6 +1447,11 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
             result["publishBlocked"] = _announce_pending_review(
                 repo, number, cfg, blocker.get("html_url"), "초안으로 남깁니다")
     if as_draft:
+        if pro or pr.get('_freshDecision'):
+            latest = gh.pr_meta(repo, number, account=acct)
+            if latest.get('headRefOid') != sha or latest.get('baseRefOid') != meta.get('baseRefOid'):
+                raise reviewer.HeadMovedError('판정 중 base/head 변경 — 초안을 교체하지 않았습니다.',
+                                              cost=result.get('cost_usd'))
         path = store.draft_path(repo, number)
         with open(path, "w", encoding="utf-8") as fp:
             fp.write("<!-- event: %s -->\n" % verdict["event"])
@@ -2209,6 +2390,11 @@ def _review_requested(cfg, repo, number, options, state, shared):
         queue_mod.remove(repo, number)
         pr = {"repo": repo, "number": number, "title": ""}
         intent = drafts_mod.user_intent(repo, number)
+        if options.get("reassess") and intent:
+            _log("수동으로 바꾼 게시 방식이 있습니다. 기존 초안을 보호하기 위해 다시 판정을 중단합니다.")
+            return "failed", None
+        if options.get("reassess"):
+            pr["_freshDecision"] = True
         if intent:
             _log("사용자가 초안을 %s(으)로 바꿔 두었습니다 — 그 방향으로 다시 리뷰합니다"
                  % drafts_mod.LABEL.get(intent, intent))
@@ -2216,7 +2402,7 @@ def _review_requested(cfg, repo, number, options, state, shared):
         try:
             r = process_pr(pr, cfg, state, force=True, mcp=shared["mcp"],
                            force_size=bool(options.get("forceSize")),
-                           rejudge=bool(options.get("rejudge")),
+                           rejudge=bool(options.get("rejudge") or options.get("reassess")),
                            full=bool(options.get("full")))
         except (gh.GhError, worktree.WorktreeError, reviewer.ReviewError) as e:
             _log(_failure_line(pr, e, indent=""))
@@ -2314,6 +2500,7 @@ def cmd_review(args, cfg):
         return 1
     repo, number = _parse_target(args.target)
     options = {"rejudge": bool(getattr(args, "rejudge", False)),
+               "reassess": bool(getattr(args, "reassess", False)),
                "agents": getattr(args, "agents", None), "note": getattr(args, "note", None),
                "forceSize": bool(getattr(args, "force_size", False)),
                "full": bool(getattr(args, "full", False))}
@@ -2421,7 +2608,7 @@ def cmd_queue(args, cfg):
     print("대기열 %d건%s" % (len(queued), "" if queued else " — 봇이 바쁠 때 `review-bot review` 로 요청하면 여기 쌓입니다"))
     for index, item in enumerate(queued, 1):
         options = item.get("options") or {}
-        flags = " ".join(filter(None, ["--rejudge" if options.get("rejudge") else "",
+        flags = " ".join(filter(None, ["--reassess" if options.get("reassess") else "--rejudge" if options.get("rejudge") else "",
                                        "--agents " + options["agents"] if options.get("agents") else "",
                                        "--force-size" if options.get("forceSize") else "",
                                        "--full" if options.get("full") else ""]))
@@ -3444,8 +3631,10 @@ def main():
     ai.set_defaults(fn=cmd_insights)
     r = sub.add_parser("review")
     r.add_argument("target")
-    r.add_argument("--rejudge", action="store_true", help="동일 base/head의 코드 검토를 재사용하고 누락 검증·판정만 갱신")
-    r.add_argument("--full", action="store_true", help="직전 리뷰를 이어받지 않고 모든 파일을 다시 검토")
+    retry = r.add_mutually_exclusive_group()
+    retry.add_argument("--full", action="store_true", help="직전 리뷰를 이어받지 않고 모든 파일을 다시 검토")
+    retry.add_argument("--reassess", action="store_true", help="검토·검증 근거를 재사용하고 이전 결론 없이 새로 판정해 초안으로 저장")
+    retry.add_argument("--rejudge", action="store_true", help="동일 base/head의 코드 검토를 재사용하고 누락 검증·판정만 갱신")
     r.add_argument("--agents", help="이번만 이 리뷰어들로 (쉼표 구분). 빠진 관점만 보완할 때")
     r.add_argument("--note", help="요약 본문 맨 위에 실을 안내 — 왜 또 리뷰가 올라왔는지")
     r.add_argument("--force-size", action="store_true",

@@ -9,6 +9,7 @@ class ImpactTests(unittest.TestCase):
     def test_impact_caps_only_maintenance_and_rejects_no_current_impact(self):
         finding = {'path': 'a.py', 'line': 1, 'severity': 'suggestion', 'title': 't', 'body': 'b'}
         for impact, expected, rejected in [('concrete', 'suggestion', False),
+                                           ('presentation', 'nit', False),
                                            ('maintainability', 'nit', False), ('none', None, True),
                                            (None, 'suggestion', False)]:
             with self.subTest(impact=impact), tempfile.TemporaryDirectory() as cwd, \

@@ -86,6 +86,16 @@ class QueueCommandTests(QueueTests):
         self.assertEqual(self.reviewed, [])
         self.assertIn('대기열에 넣었습니다 — 1번째', self.logs[0])
 
+    def test_fresh_decision_survives_queue(self):
+        with mock.patch.object(store, 'acquire_lock', return_value=False):
+            self.bot['cmd_review'](self.args(7, reassess=True), CFG)
+        self.assertEqual(queue.first()['options'], {'reassess': True})
+        with mock.patch.dict(self.globals, {'process_pr': mock.Mock(return_value={'skipped': 'test'})}):
+            self.bot['_drain_queue'](CFG, {}, {})
+            run = self.globals['process_pr']
+            self.assertTrue(run.call_args.kwargs['rejudge'])
+            self.assertTrue(run.call_args.args[0]['_freshDecision'])
+
     def test_the_review_that_holds_the_lock_takes_the_queue_before_letting_go(self):
         queue.add('o/r', 2, {'rejudge': True, 'agents': 'b'})
         queue.add('o/r', 3)

@@ -777,8 +777,20 @@ final class BotStore {
     }
 
     /// 봇이 쉬고 있으면 바로 돌고, 다른 PR 을 보는 중이면 대기열에 들어간다.
-    func review(_ repo: String, _ number: Int, reuseEvidence: Bool = false) async {
-        let options = reuseEvidence ? ["--rejudge"] : []
+    enum ReviewMode {
+        case resume, reassess, full
+
+        var options: [String] {
+            switch self {
+            case .resume: ["--rejudge"]
+            case .reassess: ["--reassess"]
+            case .full: ["--full"]
+            }
+        }
+    }
+
+    func review(_ repo: String, _ number: Int, mode: ReviewMode = .resume) async {
+        let options = mode.options
         await runDetached(["review", "\(repo)#\(number)"] + options, label: "재리뷰")
     }
 

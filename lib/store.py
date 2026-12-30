@@ -87,6 +87,20 @@ def key(repo, number):
     return "%s#%s" % (repo, number)
 
 
+def budget_hold(data, repo, number, sha, base, account, requested_at, limit):
+    """Automatic ticks cannot restart a spent budget for the same review request."""
+    prior = data.get(key(repo, number)) or {}
+    if not prior.get('pending') or prior.get('sha') != sha:
+        return None
+    if requested_at and prior.get('requestedAt') != requested_at:
+        return None
+    for reason in (prior.get('decision') or {}).get('reasons', []):
+        if (reason.get('code') == 'TOKEN_BUDGET' and reason.get('limit') == limit
+                and reason.get('account') == account and reason.get('base') == base):
+            return reason['message']
+    return None
+
+
 def already_done(data, repo, number, sha, rereview_on_new, dry_run=False,
                  requested_at=None):
     """이 커밋을 이미 처리했는가.

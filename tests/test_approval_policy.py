@@ -701,6 +701,181 @@ class RejudgeTests(unittest.TestCase):
     def process(self):
         return self.bot['process_pr']({'repo': 'o/r', 'number': 1, '_rejudge': True}, self.cfg, {})
 
+    def pro_checkpoint(self, **updates):
+        from lib import pro_review
+        self.cfg['review']['profile'] = 'pro'
+        self.snapshot['identity'] = checkpoints.identity(self.meta, pro_review.configure(self.cfg), 'me')
+        self.snapshot['payload'].update(coverage={'complete': True})
+        self.snapshot['payload'].update(updates)
+        checkpoints.save('o/r', 1, self.snapshot)
+
+    def test_focused_review_still_executes_full_pr_and_keeps_all_diff_evidence(self):
+        self.cfg['review']['profile'] = 'pro'
+        files = [FILE, dict(FILE, filename='other.py')]
+        self.meta['changedFiles'] = len(files)
+        focus = {'changed': ['a.py'], 'reviewed': ['a.py'], 'carried': ['other.py'], 'impactChecks': []}
+        self.stack.enter_context(mock.patch.object(self.bot['rereview'], 'plan', return_value=focus))
+        self.prepare.side_effect = None
+        self.prepare.return_value = (self.temp.name, 'head', self.temp.name, 'ref')
+        self.review.side_effect = None
+        self.review.return_value = {'findings': [], 'errors': [], 'summary': 'checked',
+                                    'coverage': {'complete': True, 'focus': focus}, '_meta': {'cost_usd': 1}}
+        for target, name, value in [(github, 'pr_files', files), (worktree, 'complete_patches', files),
+                                    (worktree, 'file_history', {}), (github, 'file_review_comments', {}),
+                                    (github, 'linked_issues', []), (worktree, 'cleanup', []),
+                                    (self.bot['janitor'], 'drop_session', None)]:
+            self.stack.enter_context(mock.patch.object(target, name, return_value=value))
+        execution = self.stack.enter_context(mock.patch.object(runtime, 'collect', return_value=copy.deepcopy(GOOD)))
+        self.bot['process_pr']({'repo': 'o/r', 'number': 1}, self.cfg, {})
+        self.assertEqual(execution.call_args.args[1], files)
+        self.assertEqual(self.review.call_args.kwargs['focus'], focus)
+        self.assertEqual(checkpoints.load('o/r', 1)['files'], files)
+        self.assertIn('직전 검토 이후', self.post.call_args.args[3])
+
+    def test_impact_discovery_precedes_execution_and_new_review_gap_blocks_approval(self):
+        self.cfg['review']['profile'] = 'pro'
+        self.prepare.side_effect = None
+        self.prepare.return_value = (self.temp.name, 'head', self.temp.name, 'ref')
+        Path(self.temp.name, 'checkout.html').write_text('checkout')
+        self.review.side_effect = None
+        new = dict(source='a.py', path='checkout.html', behavior='preserve checkout totals', browser=True)
+        self.review.return_value = {'findings': [], 'errors': [], 'summary': 'checked',
+                                    'coverage': {'complete': True}, '_meta': {'cost_usd': 1},
+                                    '_tasks': {'core': {'regressionChecks': [new, new]}}}
+        for target, name, value in [(worktree, 'complete_patches', [FILE]), (worktree, 'file_history', {}),
+                                    (github, 'file_review_comments', {}), (github, 'linked_issues', []),
+                                    (worktree, 'cleanup', []), (self.bot['janitor'], 'drop_session', None)]:
+            self.stack.enter_context(mock.patch.object(target, name, return_value=value))
+        impact = self.bot['impact']
+        first = impact.requirement('a.py', 'old.py', 'test import', candidate=True)
+        self.stack.enter_context(mock.patch.object(impact, 'discover', return_value=[first]))
+        initial = dict(copy.deepcopy(GOOD), impactRequirements=[first], cost_usd=2,
+                       plan={'unrelatedImpacts': {first['id']: 'different name'}})
+        def collect(meta, files, wt, config, **kw):
+            if not self.review.called:
+                self.assertEqual(meta['_impact'], [first])
+                return initial
+            self.assertIs(kw['previous'], initial)
+            self.assertEqual(len(meta['_impact']), 2)
+            self.assertEqual(meta['_impact'][1]['path'], 'checkout.html')
+            return dict(copy.deepcopy(initial), cost_usd=3)
+        execution = self.stack.enter_context(mock.patch.object(runtime, 'collect', side_effect=collect))
+        result = self.bot['process_pr']({'repo': 'o/r', 'number': 1}, self.cfg, {})
+        self.assertEqual(execution.call_count, 2)
+        self.assertEqual(result['followUps'][-1]['missing'], 1)
+        self.assertEqual(result['cost_usd'], 6)
+        self.assertEqual(result['event'], 'COMMENT')
+        self.assertIn('checkout.html', self.post.call_args.args[3])
+        self.assertEqual(self.judge.call_args.args[1]['runtime']['impactRequirements'][1]['path'], 'checkout.html')
+
+    def test_new_decision_does_not_copy_previous_verdict_or_publish(self):
+        self.pro_checkpoint()
+        self.process()
+        self.assertEqual(self.judge.call_count, 1)
+        self.judge.return_value = {'event': 'COMMENT', 'reason': 'new decision', 'placements': {}}
+        self.stack.enter_context(mock.patch.object(store, 'DRAFTS', self.temp.name))
+        self.cfg['notify'] = {'enabled': False}
+        result = self.bot['process_pr']({'repo': 'o/r', 'number': 1, '_freshDecision': True},
+                                        self.cfg, {}, force=True, rejudge=True)
+        self.assertEqual(result['cache'], {'review': True, 'runtime': True, 'decision': False})
+        self.assertEqual(self.judge.call_count, 2)
+        self.assertEqual(self.post.call_count, 1)
+        self.assertFalse(result['posted'])
+        self.assertEqual(json.loads(Path(result['draftPayload']).read_text())['reason'], 'new decision')
+        self.assertFalse(checkpoints.load('o/r', 1)['watchCI'])
+
+    def test_failed_judge_retries_only_judgment(self):
+        self.pro_checkpoint()
+        self.judge.side_effect = reviewer.ReviewError('temporary error')
+        with self.assertRaises(reviewer.ReviewError):
+            self.process()
+        self.assertTrue(checkpoints.progress_path('o/r', 1).exists())
+        self.judge.side_effect = None
+        result = self.bot['process_pr']({'repo': 'o/r', 'number': 1}, self.cfg, {}, force=True, rejudge=True)
+        self.assertEqual(result['cache'], {'review': True, 'runtime': True, 'decision': False})
+        self.assertFalse(checkpoints.progress_path('o/r', 1).exists())
+        self.assertEqual(self.judge.call_count, 2)
+        self.post.assert_called_once()
+
+    def test_head_move_during_review_stops_before_judge_and_saves_evidence(self):
+        self.pro_checkpoint()
+        with mock.patch.object(github, 'pr_meta', side_effect=[self.meta, dict(self.meta, headRefOid='new')]):
+            with self.assertRaises(reviewer.HeadMovedError):
+                self.process()
+        self.judge.assert_not_called()
+        self.post.assert_not_called()
+        new = dict(self.snapshot['identity'], head='new')
+        previous = checkpoints.latest_progress('o/r', 1, new, None)
+        self.assertNotIn('_reuse', previous)
+        self.assertFalse(checkpoints.review_context(previous, new)['sameRevision'])
+        self.assertIsNone(checkpoints.latest_progress('o/r', 1, dict(new, account='someone'), None))
+
+    def test_partial_failure_reuses_finished_reviewers_and_runtime(self):
+        self.cfg['review'].update(profile='pro', followUp=False)
+        self.prepare.side_effect = None
+        self.prepare.return_value = (self.temp.name, 'head', self.temp.name, 'ref')
+        for target, name, value in [(worktree, 'complete_patches', [FILE]), (worktree, 'file_history', {}),
+                                    (github, 'file_review_comments', {}), (github, 'linked_issues', []),
+                                    (worktree, 'cleanup', []), (self.bot['janitor'], 'drop_session', None)]:
+            self.stack.enter_context(mock.patch.object(target, name, return_value=value))
+        execution = self.stack.enter_context(mock.patch.object(runtime, 'collect', return_value=copy.deepcopy(GOOD)))
+        tasks = {'batch-001-code-reviewer': {'findings': [], '_meta': {'cost_usd': 1}}}
+        self.review.side_effect = [
+            {'findings': [], 'errors': ['failed security'], '_tasks': tasks,
+             'coverage': {'complete': False}, '_meta': {'cost_usd': 1}},
+            {'findings': [], 'errors': [], '_tasks': tasks,
+             'coverage': {'complete': True}, '_meta': {'cost_usd': 1}}]
+        pr = {'repo': 'o/r', 'number': 1}
+        with self.assertRaises(reviewer.ReviewError):
+            self.bot['process_pr'](pr, self.cfg, {}, force=True)
+        self.post.assert_not_called()
+        self.bot['process_pr'](pr, self.cfg, {}, force=True, rejudge=True)
+        self.assertEqual(execution.call_count, 1)
+        self.assertEqual(self.review.call_args.kwargs['previous_tasks'], tasks)
+        self.post.assert_called_once()
+
+    def test_pro_success_keeps_runtime_and_uses_sonnet_without_polish(self):
+        self.pro_checkpoint()
+        with mock.patch.object(reviewer, 'polish', side_effect=AssertionError('unexpected polish')):
+            self.assertTrue(self.process()['posted'])
+        self.assertEqual(self.judge.call_args.kwargs['model'], 'sonnet')
+        self.post.assert_called_once()
+
+    def test_pro_blocks_incomplete_verification_even_on_rejudge(self):
+        self.pro_checkpoint(findings=[{'_verify': {'error': 'timeout'}}])
+        with self.assertRaisesRegex(reviewer.ReviewError, '미완료'):
+            self.process()
+        self.judge.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_metered_judge_exhaustion_never_posts_or_restarts_on_tick(self):
+        from lib import usage
+        self.cfg['review']['tokenBudget'] = 10
+        self.pro_checkpoint()
+        def spend(*args, **kwargs):
+            usage.add({'usage': {'output_tokens': 10}}, tag='verdict')
+            return {'event': 'APPROVE', 'reason': 'verified', 'placements': {}}
+        self.judge.side_effect = spend
+        result = self.process()
+        self.assertEqual(result['event'], 'PENDING')
+        self.assertEqual(result['decision']['reasons'][0]['consumed'], 10)
+        self.assertFalse(result['posted'])
+        self.post.assert_not_called()
+        state = {}
+        store.mark(state, 'o/r', 1, 'head', pending=True, decision=result['decision'])
+        self.assertIn('skipped', self.bot['process_pr']({'repo': 'o/r', 'number': 1}, self.cfg, state))
+        self.assertEqual(self.judge.call_count, 1)
+        self.assertIsNone(store.budget_hold(state, 'o/r', 1, 'head', 'base', 'me', 'later', 10))
+        self.assertIsNone(store.budget_hold(state, 'o/r', 1, 'new', 'base', 'me', None, 10))
+        self.assertIsNone(store.budget_hold(state, 'o/r', 1, 'head', 'base', 'me', None, 20))
+
+    def test_pro_blocks_failed_judge(self):
+        self.pro_checkpoint()
+        self.judge.side_effect = reviewer.ReviewError('timeout')
+        with self.assertRaisesRegex(reviewer.ReviewError, '미완료'):
+            self.process()
+        self.post.assert_not_called()
+
     def test_ci_completion_rejudges_without_repeating_review_and_posts_once(self):
         result = self.process()
         self.assertTrue(result['posted'])
@@ -829,6 +1004,29 @@ class RejudgeTests(unittest.TestCase):
         plan = {'tests': [{'name': 'heads', 'command': 'alembic heads'}], 'scenarios': [], 'testsApplicable': True}
         planned, _ = validation.preserve(plan, previous)
         self.assertIn('alembic downgrade && alembic upgrade', [t['command'] for t in planned['tests']])
+
+    def test_replay_rejects_cross_revision_plan_and_same_head_followup(self):
+        prior_input = runpy.run_path(str(BOT.parent / 'scripts/pro-replay.py'))['_prior_input']
+        source = Path(self.temp.name, 'source.json')
+        record = dict(self.snapshot, repo='o/r', number=1)
+        record['payload']['runtime']['plan'] = dict(testsApplicable=True, visualApplicable=False,
+            setup='build harness', tests=[dict(name='unit', command='pytest')], scenarios=[],
+            start='', browser='', limitations=[])
+        source.write_text(json.dumps(record))
+        data = dict(meta=self.meta, repo='o/r', number=1, account='me', obligations=None,
+                    files=[FILE], ci=record['ci'])
+        restored = prior_input(data, plan_from=source)['payload']['runtime']
+        self.assertEqual(restored['replayPlan']['setup'], 'build harness')
+        self.assertNotIn('tests', restored)
+        self.assertNotIn('status', restored)
+        with self.assertRaises(ValueError):
+            prior_input(data, previous_run=source)
+        changed = dict(data, meta=dict(self.meta, headRefOid='new'))
+        with self.assertRaises(ValueError):
+            prior_input(changed, plan_from=source)
+        with self.assertRaises(ValueError):
+            prior_input(dict(changed, number=2), previous_run=source)
+        self.assertEqual(prior_input(changed, previous_run=source)['identity']['head'], 'head')
 
     def test_required_checks_survive_even_when_no_evidence_is_reusable(self):
         roundtrip = {'id': 'roundtrip', 'name': 'migration roundtrip', 'command': 'alembic downgrade && alembic upgrade'}

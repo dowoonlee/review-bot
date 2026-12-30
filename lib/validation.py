@@ -62,8 +62,10 @@ def check_id(test):
 def satisfied(test):
     if test.get('status') != 'passed':
         return False
-    if not test.get('required', True) or not test.get('cases'):
+    if not test.get('required', True):
         return True
+    if not test.get('cases'):
+        return not test.get('requiredCases')
     required = required_cases(test)
     passed = {c['id'] for c in test['cases'] if c['status'] == 'passed'}
     return bool(passed) and required <= passed
@@ -132,7 +134,58 @@ def browser_navigation_failed(result):
         result.get('output') or '', re.M))
 
 
-def failure_kind(result, browser=False):
+# Recognize literal probe writes, not a filename mentioned in a runner's arguments.
+# Shell expansion beyond a simple path variable is deliberately not inferred.
+_PROBE_WRITE = re.compile(
+    r"""^[ \t]*cat[ \t]*>[ \t]*["']?([\w./$-]+)["']?[ \t]*<<[ \t]*["']?(\w+)["']?[ \t]*\n"""
+    r'(?s:(.*?))^\2$', re.M)
+
+
+def _probe_sources(script):
+    for match in _PROBE_WRITE.finditer(script):
+        path, _, source = match.groups()
+        if path.startswith('$'):
+            assignment = re.compile(rf"""^{re.escape(path[1:])}=["']?([\w./-]+)["']?$""", re.M)
+            values = assignment.findall(script, 0, match.start())
+            if len(values) != 1:
+                continue
+            path = values[0]
+        yield path, source
+
+
+def _node_collection_error(case):
+    path, _, name = case.get('id', '').partition('::')
+    # Vitest reports a file, not a test, when setup failed before collection.
+    return (path == name and path.endswith(('.ts', '.tsx', '.js', '.jsx'))
+            and re.fullmatch(r'(?:ReferenceError: )?window is not defined', case.get('message') or ''))
+
+
+def _probe_error(case, command, setup):
+    identity, message = case.get('id', ''), case.get('message') or ''
+    if (re.search(r'(?:^|[./])test_zz_review_\w+(?:\.py)?::', identity)
+            and re.match(r'^(?:ValueError|RuntimeError): [A-Z][A-Z0-9_]+ must be set\b', message)):
+        return True
+    duplicate = re.fullmatch(r"TypeError: (\w+)\(\) got multiple values for argument '(\w+)'", message)
+    if not duplicate and not _node_collection_error(case):
+        return False
+    module = identity.partition('::')[0]
+    for script in (command, setup):
+        for path, source in _probe_sources(script):
+            if duplicate:
+                # A product API with the same exception is not a broken fixture.
+                target = module.removesuffix('.py').replace('.', '/') + '.py'
+                if not ('/' + path).endswith('/' + target):
+                    continue
+                helper, argument = duplicate.groups()
+                if re.search(rf'(?m)^\s*(?:async\s+)?def\s+{helper}\s*\([^)]*\b{argument}\b', source):
+                    return True
+            elif (('/' + path).endswith('/' + module)
+                  and re.search(r'@vitest-environment\s+node\b', source)):
+                return True
+    return False
+
+
+def failure_kind(result, browser=False, *, setup=''):
     if result.get('status') in ('passed', 'baseline'):
         return None
     if result.get('failureKind'):
@@ -157,12 +210,10 @@ def failure_kind(result, browser=False):
     failed = [c for c in result.get('cases') or [] if c.get('status') == 'failed']
     if failed and all(re.search(BROWSER_MISSING, c.get('message') or '') for c in failed):
         return 'infrastructure'
-    # The sandbox lacked something the test needs; the bot's setup is what has to change.
-    if missing_tools(result):
-        return 'plan'
-    # A failure inside a test is not an infrastructure failure just because its
-    # assertion/traceback mentions TimeoutError or ConnectionError.
-    if any(c.get('status') == 'failed' for c in result.get('cases', [])):
+    # A product failure in the same report must still block command replacement.
+    if failed:
+        if all(missing_tool(c) or _probe_error(c, result.get('command') or '', setup) for c in failed):
+            return 'plan'
         return 'test'
     if re.search(r'No test files found|No tests found|no tests ran|command not found|Failed to spawn', output, re.I):
         return 'plan'
@@ -176,39 +227,127 @@ def failure_kind(result, browser=False):
     return 'test'
 
 
+_PLAN_FIELDS = ('name', 'command', 'report', 'required', 'requiredCases', 'scopeReason', 'requires',
+                'covers', 'impactCases', 'scopeChecks', 'artifactPaths', 'nativeArtifact', 'ciChecks', 'ciReason', 'image')
+
+
+def _test_spec(test):
+    return {k: test[k] for k in ('id', 'repairReason', *_PLAN_FIELDS) if k in test}
+
+
+def _rejected_impacts(previous):
+    return {key for key, proof in (previous.get('impactProofs') or {}).items()
+            if proof.get('verified') is False}
+
+
+def _unbind_rejected(test, rejected):
+    if rejected.intersection(test.get('covers', [])):
+        test['covers'] = [k for k in test['covers'] if k not in rejected]
+    if rejected.intersection(test.get('impactCases', {})):
+        test['impactCases'] = {k: v for k, v in test['impactCases'].items() if k not in rejected}
+
+
 def obligations(previous):
     previous = previous or {}
     saved = {}
-    for test in previous.get('requirements') or (previous.get('plan') or {}).get('tests', []):
-        if previous.get('requirements') or test.get('required', True):
-            saved[check_id(test)] = copy.deepcopy(test)
+    for test in previous.get('requirements') or []:
+        spec = copy.deepcopy(_test_spec(test))
+        if test.get('confirmedCases'):
+            spec['confirmedCases'] = True
+        saved[check_id(test)] = spec
+    plan = previous.get('plan') or {}
+    setup = plan.get('setup') or ''
+    for test in plan.get('tests') or []:
+        if isinstance(test, dict) and test.get('required', True) and check_id(test) not in saved:
+            saved[check_id(test)] = copy.deepcopy(_test_spec(test))
     for test in previous.get('tests', []):
-        if test.get('status') == 'failed' and failure_kind(test) == 'test':
-            # Even a broad regression run cannot disappear after discovering a failure.
-            saved.setdefault(check_id(test), copy.deepcopy(test))
         identity = check_id(test)
+        if identity not in saved and test.get('status') == 'failed' and failure_kind(test, setup=setup) == 'test':
+            # Even a broad regression run cannot disappear after discovering a failure.
+            saved[identity] = copy.deepcopy(_test_spec(test))
         if identity in saved and test.get('cases') and saved[identity].get('required', True):
-            # Once concrete cases have been observed, selecting fewer cases is not a repair.
-            # A saved list that names every observed case is the whole run, not a planner's
-            # subset: it is re-derived so a designed skip or a same-cause base failure
-            # recorded under an older rule does not stay required.
-            listed = saved[identity].get('requiredCases')
-            if listed and {c['id'] for c in test['cases']} <= set(listed):
-                saved[identity].pop('requiredCases', None)
+            spec = saved[identity]
+            listed = spec.get('requiredCases')
+            # Older whole-run snapshots included unexecuted skips. Migrate once;
+            # a later skip does not undo an obligation confirmed in an earlier run.
+            if (listed and not spec.get('confirmedCases') and not spec.get('scopeReason')
+                    and {c['id'] for c in test['cases']} == set(listed)):
+                spec.pop('requiredCases')
                 listed = None
-            observed = sorted(required_cases({'cases': test['cases']}))
-            if observed:
-                saved[identity]['requiredCases'] = listed or observed
+            if not listed or not spec.get('scopeReason'):
+                observed = {c['id'] for c in test['cases'] if executed(c) and not (
+                    c['status'] == 'failed' and _node_collection_error(c)
+                    and _probe_error(c, test.get('command') or '', setup))}
+                if observed:
+                    spec['requiredCases'] = sorted(observed.union(listed or ()))
+    # Keep the required command and observed cases. A rejected claim must be
+    # rebound to an actual assertion, not locked to the same unrelated case.
+    rejected = _rejected_impacts(previous)
+    for test in saved.values():
+        if rejected:
+            _unbind_rejected(test, rejected)
+        if test.get('requiredCases'):
+            # Automatic whole-run scopes must include even a binding missing from
+            # a partial report. Never turn an unscoped run into just its bindings.
+            bindings = [v for k, v in test.get('impactCases', {}).items() if k.startswith('reg-')]
+            if bindings:
+                test['requiredCases'] = list(dict.fromkeys(test['requiredCases'] + bindings))
+            test['confirmedCases'] = True
     return list(saved.values())
+
+
+def _replay_plan(previous):
+    # A frozen checkpoint can itself pass through carry again. Only a complete
+    # collection supplies a new plan; neither path ever supplies outcomes.
+    plan = previous.get('replayPlan') if 'status' not in previous else (
+        previous.get('plan') if previous['status'] == 'complete' else None)
+    if (not isinstance(plan, dict) or not isinstance(plan.get('tests'), list)
+            or not all(isinstance(t, dict) for t in plan['tests'])
+            or not all(isinstance(plan.get(k), str) for k in ('setup', 'start', 'browser'))
+            or not all(isinstance(plan.get(k), bool) for k in ('testsApplicable', 'visualApplicable'))):
+        return None
+    fields = ('setup', 'start', 'browser', 'services', 'databaseSetup', 'testsApplicable', 'visualApplicable',
+              'scenarios', 'limitations', 'notes', 'unrelatedImpacts', 'visualCiChecks', 'visualCiReason')
+    replay = {k: plan[k] for k in fields if k in plan}
+    replay['tests'] = [_test_spec(test) for test in plan['tests']]
+    return copy.deepcopy(replay)
+
+
+def _visual_required(previous):
+    return (previous.get('visualApplicable') is True
+            or (previous.get('plan') or {}).get('visualApplicable') is True)
 
 
 def carry(previous):
     """What a PR must prove outlives a bot change; outcomes from older bot code do not."""
+    from lib import impact
+
+    previous = previous or {}
     required = obligations(previous)
-    if not required:
+    impacts = impact.retained(previous)
+    plan = previous.get('plan') or {}
+    scenarios = plan.get('scenarios') or []
+    replay = _replay_plan(previous)
+    visual = _visual_required(previous)
+    if not required and not impacts and not scenarios and not visual and not replay:
         return None
-    scenarios = ((previous or {}).get('plan') or {}).get('scenarios') or []
-    return {'requirements': required, 'plan': {'scenarios': list(scenarios)}}
+    result = {'requirements': required, 'plan': {'scenarios': list(scenarios)}}
+    if visual:
+        result['plan']['visualApplicable'] = True
+    if replay:
+        result['replayPlan'] = replay
+    if plan.get('unrelatedImpacts'):
+        result['plan']['unrelatedImpacts'] = copy.deepcopy(plan['unrelatedImpacts'])
+    if impacts:
+        result['impactRequirements'] = copy.deepcopy(impacts)
+    rejected = _rejected_impacts(previous)
+    if rejected:
+        for stored in (result['plan'], replay or {}):
+            for key in rejected:
+                stored.get('unrelatedImpacts', {}).pop(key, None)
+            for test in stored.get('tests', []):
+                _unbind_rejected(test, rejected)
+    return result
 
 
 def command_core(command):
@@ -250,18 +389,17 @@ def repeated_plan_failures(plan, previous=None):
     if plan.get('setup') != ((previous or {}).get('plan') or {}).get('setup'):
         return []  # The environment was repaired; the same command now runs somewhere else.
     failed = {check_id(t): t for t in (previous or {}).get('tests', [])
-              if t.get('status') == 'failed' and failure_kind(t) == 'plan'}
+              if t.get('status') == 'failed' and failure_kind(t, setup=plan.get('setup') or '') == 'plan'}
     return [test for test in plan.get('tests', [])
             if test.get('id') in failed and
             command_core(test.get('command', '')) == command_core(failed[test['id']].get('command', '')) and
             test.get('report') == failed[test['id']].get('report')]
 
 
-_PLAN_FIELDS = ('name', 'command', 'report', 'required', 'requiredCases', 'scopeReason', 'requires',
-                'covers', 'scopeChecks', 'artifactPaths', 'nativeArtifact', 'ciChecks', 'ciReason', 'image')
-
-
 def preserve(plan, previous=None):
+    prior_plan = (previous or {}).get('plan') or {}
+    if _visual_required(previous or {}) and plan.get('visualApplicable') is not True:
+        raise ContractError('기존 화면 검증을 생략할 수 없습니다. visualApplicable=true와 브라우저 계획을 유지하세요.')
     plan = copy.deepcopy(plan)
     old = {check_id(t): t for t in obligations(previous)}
     results = {check_id(t): t for t in (previous or {}).get('tests', [])}
@@ -284,7 +422,8 @@ def preserve(plan, previous=None):
                 raise ContractError('scopeChecks는 원래 명령을 유지하고 변경 범위를 검사할 별도 항목에 연결하세요: '
                                     + original['name'])
             if changed and (satisfied(outcome) or
-                            (outcome.get('status') == 'failed' and failure_kind(outcome) == 'test')):
+                            (outcome.get('status') == 'failed'
+                             and failure_kind(outcome, setup=prior_plan.get('setup') or '') == 'test')):
                 test = {k: original[k] for k in _PLAN_FIELDS if k in original}
                 test['id'] = identity
             elif changed and not test.get('repairReason'):
@@ -300,6 +439,12 @@ def preserve(plan, previous=None):
             if original.get('nativeArtifact'):
                 for key in ('nativeArtifact', 'ciChecks', 'ciReason'):
                     test[key] = original[key]
+            impacts = [c for c in original.get('covers', []) if c.startswith('reg-')]
+            if impacts:
+                test['covers'] = list(dict.fromkeys(impacts + test.get('covers', [])))
+                if original.get('impactCases'):
+                    # A repair may add a case but must not silently substitute a weaker one.
+                    test['impactCases'] = {**test.get('impactCases', {}), **original['impactCases']}
             if original.get('scopeChecks'):
                 test['scopeChecks'] = list(dict.fromkeys(original['scopeChecks'] + test.get('scopeChecks', [])))
             if original.get('requires'):
@@ -324,7 +469,10 @@ def preserve(plan, previous=None):
     plan['tests'] = checks
     if any(t.get('required', True) for t in checks):
         plan['testsApplicable'] = True
-    prior_scenarios = ((previous or {}).get('plan') or {}).get('scenarios') or []
-    plan['scenarios'] = list(dict.fromkeys(plan['scenarios'] + prior_scenarios))
+    prior_scenarios = prior_plan.get('scenarios') or []
+    plan['scenarios'] = list(dict.fromkeys((plan.get('scenarios') or []) + prior_scenarios))
     required = [copy.deepcopy(t) for t in checks if t.get('required', True) or t['id'] in old]
+    for test in required:
+        if test.get('requiredCases'):
+            test['confirmedCases'] = True
     return plan, required

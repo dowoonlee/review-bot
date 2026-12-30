@@ -1,5 +1,7 @@
 """리뷰 요청과 토큰 사용량 장부."""
 import json
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import unittest
 from unittest import mock
 
@@ -88,6 +90,62 @@ class UsageTests(unittest.TestCase):
             reviewer._run_model('p', '/tmp', 'sonnet', 1, 10, 'tag', '', 'findings', None)
         usage.finish()
         self.assertEqual(self.reviews()[0]['output'], 20)
+
+    def test_concurrent_workers_settle_and_queued_reviews_cannot_start(self):
+        usage.begin('o/r', 1, 'pro')
+        usage.set_budget(370)
+        admitted = threading.Barrier(2, timeout=5)
+        def invoke(*args):
+            admitted.wait()
+            return json.dumps(envelope()), '', 0
+        def run(tag):
+            return reviewer._run('p', '/tmp', 'sonnet', 1, 10, tag)
+        with mock.patch.object(reviewer, '_invoke', side_effect=invoke) as call:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(run, ['batch-001-code-reviewer', 'batch-001-security-reviewer']))
+            for tag in ('batch-002-code-reviewer', 'integration-code-reviewer', 'verify-1', 'verdict'):
+                with self.assertRaises(usage.BudgetExceeded) as denied:
+                    run(tag)
+                self.assertEqual((denied.exception.consumed, denied.exception.limit), (740, 370))
+            self.assertEqual(call.call_count, 2)
+        usage.finish()
+        row, = self.reviews()
+        self.assertEqual(row['tokenBudget'], 370)
+        self.assertEqual(row['stages']['batch']['calls'], 2)
+        self.assertEqual(row['reviewers']['security-reviewer']['cacheRead'], 300)
+        usage.begin('o/r', 2, 'standard')
+        usage.set_budget(1)
+        usage.add(envelope())
+        usage.check_budget()
+
+    def test_resume_and_refusal_fallback_stop_at_exact_threshold(self):
+        for stop in ('tool_use', 'refusal'):
+            with self.subTest(stop=stop), mock.patch.object(reviewer, '_REFUSED', set()):
+                usage.begin('o/r', 1, 'pro')
+                usage.set_budget(370)
+                out = json.dumps(envelope(stop_reason=stop))
+                with mock.patch.object(reviewer, '_invoke', return_value=(out, '', 1)) as call:
+                    with self.assertRaises(usage.BudgetExceeded) as denied:
+                        reviewer._run('p', '/tmp', 'sonnet', 1, 10, 'batch-001-code-reviewer')
+                    self.assertEqual(call.call_count, 1)
+                    self.assertEqual(denied.exception.consumed, 370)
+                usage.finish()
+
+    def test_unmetered_result_or_timeout_cannot_be_retried_or_accepted(self):
+        for effect in ([('{"result":"{\\"event\\":\\"APPROVE\\"}"}', '', 0)],
+                       [('invalid', '', 1)], reviewer.ReviewError('timeout')):
+            usage.begin('o/r', 1, 'pro')
+            usage.set_budget(1000)
+            usage.add(envelope())
+            with mock.patch.object(reviewer, '_invoke', side_effect=effect) as call:
+                for _ in range(2):
+                    with self.assertRaises(usage.BudgetExceeded) as denied:
+                        reviewer._run('p', '/tmp', 'sonnet', 1, 10, 'verdict', tools='', key='event')
+                    self.assertTrue(denied.exception.unmetered)
+                    self.assertEqual(denied.exception.consumed, 370)
+                self.assertEqual(call.call_count, 1)
+            usage.finish()
+        self.assertEqual([row['stages']['verdict']['unmetered'] for row in self.reviews()], [True] * 3)
 
     def test_prune_drops_only_old_rows(self):
         usage.note_request('o/r', 1, {'at': '2020-01-01T00:00:00Z', 'by': 'a'}, 'b')

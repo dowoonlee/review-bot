@@ -59,14 +59,69 @@ def spent(envelope):
     return out
 
 
-def begin(repo, number):
+def begin(repo, number, profile="standard"):
     global _METER
     with _LOCK:
         _METER = dict(dict.fromkeys(TOKEN_FIELDS, 0), cost_usd=0.0, calls=0,
-                      repo=repo, number=number, by="", author="")
+                      repo=repo, number=number, by="", author="", profile=profile, stages={})
 
 
-def add(envelope, resumed_from=None):
+class BudgetExceeded(RuntimeError):
+    """Not a model failure: never retry, salvage, or substitute another model."""
+
+    def __init__(self, meter):
+        self.consumed = sum(meter[field] for field in TOKEN_FIELDS)
+        self.limit = meter["tokenBudget"]
+        self.unmetered = meter.get("unmetered", False)
+        reason = "사용량 확인 불가" if self.unmetered else "예산 소진"
+        super().__init__("Pro 토큰 %s (확인된 사용량 %d / 한도 %d)" %
+                         (reason, self.consumed, self.limit))
+
+
+def set_budget(limit):
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("토큰 한도는 양의 정수여야 합니다")
+    with _LOCK:
+        if _METER is not None and _METER["profile"] == "pro":
+            _METER["tokenBudget"] = limit
+
+
+def check_budget():
+    """Admit against completed calls; already running workers still settle in add()."""
+    with _LOCK:
+        if _METER is not None and "tokenBudget" in _METER:
+            if _METER.get("unmetered") or sum(_METER[k] for k in TOKEN_FIELDS) >= _METER["tokenBudget"]:
+                raise BudgetExceeded(_METER)
+
+
+def _record(tag, now):
+    """Called under _LOCK. Unknown calls count towards every applicable bucket."""
+    stage = tag.split("-", 1)[0]
+    meters = [_METER, _METER["stages"].setdefault(stage, dict.fromkeys((*TOKEN_FIELDS, "cost_usd", "calls"), 0))]
+    if stage in ('batch', 'integration'):
+        role = tag.split('-', 2)[-1] if stage == 'batch' else tag.partition('-')[2]
+        roles = _METER.setdefault('reviewers', {})
+        if role not in roles:
+            roles[role] = dict.fromkeys((*TOKEN_FIELDS, 'cost_usd', 'calls'), 0)
+        meters.append(roles[role])
+    for meter in meters:
+        meter["calls"] += 1
+        if now is None:
+            meter["unmetered"] = True
+        else:
+            for field in TOKEN_FIELDS:
+                meter[field] += now[field]
+            meter["cost_usd"] += now["cost_usd"]
+
+
+def _unmetered(tag):
+    with _LOCK:
+        if _METER is not None and "tokenBudget" in _METER:
+            _record(tag, None)
+            raise BudgetExceeded(_METER)
+
+
+def add(envelope, resumed_from=None, tag="other"):
     """봉투 하나를 누계에 더한다. 에이전트들이 스레드로 돌아 잠그고 더한다.
 
     `resumed_from` 은 같은 세션을 이어 붙이기 전의 봉투다. 이어 붙인 봉투가 누적인지
@@ -74,8 +129,15 @@ def add(envelope, resumed_from=None):
     크거나 같으면 누적으로 보고 차이만 더한다.
     """
     if not envelope:
+        _unmetered(tag)
         return
-    now = spent(envelope)
+    try:
+        now = spent(envelope)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        _unmetered(tag)
+        raise
+    if not any(now[k] for k in TOKEN_FIELDS) or any(now[k] < 0 for k in TOKEN_FIELDS):
+        _unmetered(tag)
     if resumed_from:
         before = spent(resumed_from)
         if before["cost_usd"] > 0 and now["cost_usd"] >= before["cost_usd"]:
@@ -83,10 +145,7 @@ def add(envelope, resumed_from=None):
     with _LOCK:
         if _METER is None:
             return
-        for field in TOKEN_FIELDS:
-            _METER[field] += now[field]
-        _METER["cost_usd"] += now["cost_usd"]
-        _METER["calls"] += 1
+        _record(tag, now)
 
 
 def note_request(repo, number, requested, author):

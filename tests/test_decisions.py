@@ -93,6 +93,19 @@ class RevivedNitTests(unittest.TestCase):
         self.assertIn('설계 대안', design['dispositionReason'])
         self.assertEqual(policy.revive_verified_nits([dict(design)], {0: 'drop'}, {0: 'speculation'}), [])
 
+    def test_verified_presentation_only_cannot_become_a_required_change(self):
+        bot = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'review-bot'))
+        finding = dict(self.finding(impact='presentation', reason='wording only'),
+                       disposition='required', dispositionReason='fix this')
+        self.assertFalse(bot['_under_threshold'](finding, {'minSeverity': 'suggestion'}))
+        placements = {0: 'inline'}
+        policy.revive_verified_nits([finding], placements, {})
+        self.assertEqual((placements[0], policy.disposition(finding)), ('body', 'optional'))
+        cfg = {'allowedEvents': ['COMMENT', 'REQUEST_CHANGES']}
+        self.assertEqual(bot['_guard_event']('REQUEST_CHANGES', [finding], {}, cfg)[0], 'COMMENT')
+        defect = dict(finding, severity='suggestion', _verify={'impact': 'concrete', 'verdict': 'TRUE_POSITIVE'})
+        self.assertEqual(bot['_guard_event']('COMMENT', [finding, defect], {}, cfg)[0], 'REQUEST_CHANGES')
+
     def test_findings_the_judge_kept_are_left_alone(self):
         placements = {0: 'inline'}
         self.assertEqual(policy.revive_verified_nits([self.finding()], placements, {}), [])
