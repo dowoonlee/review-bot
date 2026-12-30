@@ -16,6 +16,7 @@ DEFAULTS = {
     # 계정이 둘 이상이면 반드시 적어야 한다. 저장소마다 "account" 로 덮어쓸 수 있다.
     "account": None,
     # "owner/name": {"localPath": "~/dev/repo", "enabled": true, "account": "..."}
+    # "hold": [123] 에 적은 PR 은 틱이 보지 않는다. `review` 로 직접 요청하면 본다.
     # 여기 없는 저장소의 PR 은 건너뛴다 — 화이트리스트가 곧 안전장치다.
     "repos": {},
     "review": {
@@ -47,6 +48,8 @@ DEFAULTS = {
         "skipDrafts": True,
         # head 가 바뀌면(=새 커밋 push) 다시 리뷰한다.
         "rereviewOnNewCommits": True,
+        # 그때 직전 리뷰 이후 diff 가 바뀐 파일만 다시 검토한다. false 면 매번 전체.
+        "incremental": True,
         # 에이전트를 동시에 띄운다. 메모리가 빠듯하면 false 로 내린다.
         "parallel": True,
         "recoveryAttempts": 2,  # 실패한 리뷰만 최대 두 번 보완
@@ -279,6 +282,11 @@ def repo_entry(cfg, repo):
     if lp:
         entry["localPath"] = os.path.expanduser(lp)
     return entry
+
+
+def held(cfg, repo, number):
+    """사람이 자동 리뷰를 미뤄 둔 PR 인가. 직접 요청한 리뷰는 막지 않는다."""
+    return number in (((cfg.get("repos") or {}).get(repo) or {}).get("hold") or [])
 
 
 def post_mode(cfg):

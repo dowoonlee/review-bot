@@ -7,6 +7,12 @@ import time
 from lib import store, config, agents, validation
 
 
+# 무엇을 검토하는지가 아니라 어떻게 돌리는지만 정하는 설정.
+EXECUTION_ONLY = ('workers', 'parallel', 'timeoutSec', 'maxTurns', 'recoveryAttempts', 'followUp', 'verify',
+                  'batchMaxFiles', 'batchMaxChars', 'maxDiffLines', 'maxChangedFiles',
+                  'rereviewOnNewCommits', 'skipDrafts', 'incremental')
+
+
 def _path(repo, number):
     key = hashlib.sha256(('%s#%s' % (repo, number)).encode()).hexdigest()
     return Path(store.STATE_DIR, 'checkpoints', key + '.json')
@@ -31,6 +37,10 @@ def identity(meta, cfg, account):
     review_key = digest({'config': review_cfg, 'roles': definitions, 'repomind': cfg.get('repomind')},
                         ('lib/reviewer.py', 'lib/batches.py', 'lib/agents.py', 'review-bot',
                          'prompts/review.md', 'prompts/verify.md'))
+    # 새 커밋에서 이전 검토를 이어받아도 되는가. 봇 코드나 실행 방식(동시성·시간 제한)이
+    # 바뀐 것은 이미 끝난 검토의 내용을 바꾸지 않으므로 넣지 않는다.
+    criteria = digest({'config': {k: v for k, v in review_cfg.items() if k not in EXECUTION_ONLY},
+                       'roles': definitions, 'repomind': cfg.get('repomind')}, ('prompts/review.md',))
     entry = (cfg.get('repos') or {}).get(meta.get('_repo')) or {}
     runtime_cfg = config._merge(cfg.get('review', {}).get('runtime') or {}, entry.get('runtime') or {})
     runtime_cfg.pop('minFreeDiskGiB', None)  # Admission capacity does not change completed evidence.
@@ -44,7 +54,7 @@ def identity(meta, cfg, account):
     decision_key = digest({'review': review_key, 'runtime': runtime_key, 'post': post_cfg},
                           ('lib/policy.py', 'prompts/verdict.md'))
     return {'head': meta.get('headRefOid'), 'base': meta.get('baseRefOid'),
-            'account': account, 'review': review_key, 'runtime': runtime_key, 'decision': decision_key}
+            'account': account, 'criteria': criteria, 'review': review_key, 'runtime': runtime_key, 'decision': decision_key}
 
 
 def load(repo, number, expected=None):

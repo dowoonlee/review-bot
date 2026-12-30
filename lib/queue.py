@@ -15,7 +15,7 @@ import time
 
 from lib import store
 
-OPTIONS = ('rejudge', 'agents', 'note', 'forceSize')
+OPTIONS = ('rejudge', 'agents', 'note', 'forceSize', 'full')
 
 
 def path():

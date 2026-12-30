@@ -61,7 +61,7 @@ class QueueCommandTests(QueueTests):
         self.globals = self.bot['cmd_review'].__globals__
         self.logs, self.reviewed = [], []
 
-        def process(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge=False):
+        def process(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge=False, full=False):
             self.reviewed.append((pr['number'], rejudge, cfg['review']['agents']))
             if pr['number'] == 13:
                 raise reviewer.ReviewError('boom')

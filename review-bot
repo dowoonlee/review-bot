@@ -66,6 +66,7 @@ from lib import insight_api
 from lib import selection
 from lib import issues as issues_mod
 from lib import home_tasks
+from lib import incremental
 from lib import store
 from lib import worktree
 from lib import paths
@@ -475,6 +476,10 @@ def _summary_body(payload, inline, demoted, verdict=None, note=None):
         parts.append("- 검토가 일부만 끝났습니다: 변경 파일 %d개 · %d묶음 · 묶음 검토 완료 %d/%d · 통합 검토 완료 %d/%d" % (
             coverage["files"], coverage["batches"], coverage["completed"], coverage["planned"],
             coverage["integrationCompleted"], coverage["integrationPlanned"]))
+    if coverage.get("incremental"):
+        since = coverage["incremental"]
+        parts.append("- 증분 검토: 직전 리뷰(`%s`) 이후 바뀐 파일 %d개를 다시 보았고, 나머지는 직전 검토를 이어받았습니다." % (
+            since["head"][:9], since["changed"] + since["removed"]))
     if coverage:
         verified = policy.artifact_checks(payload)
         for missing in coverage.get("unavailable") or []:
@@ -735,10 +740,10 @@ def _current_post_mode(cfg):
         return "draft"
 
 
-def process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge=False):
+def process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge=False, full=False):
     usage.begin(pr["repo"], pr["number"])
     try:
-        return _process_pr(pr, cfg, state, force, mcp, force_size, rejudge)
+        return _process_pr(pr, cfg, state, force, mcp, force_size, rejudge, full)
     finally:
         store.clear_current()
         try:
@@ -752,7 +757,7 @@ def process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge=
             _log("  이전 실행 증거 정리 실패 — 다음 틱에서 다시 봅니다: %s" % e)
 
 
-def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge=False):
+def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge=False, full=False):
     """PR 하나를 리뷰하고 게시까지. 결과 dict 를 돌려준다."""
     repo, number = pr["repo"], pr["number"]
     rcfg, pcfg = cfg["review"], cfg["post"]
@@ -802,6 +807,7 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
     except OSError as e:
         _log("  리뷰 요청 기록 실패: %s" % e)
     identity = checkpoints.identity(meta, cfg, me)
+    basis = incremental.basis(checkpoints.load(repo, number), identity)
     if force:
         prior = checkpoints.review_context(checkpoints.load(repo, number), identity)
         draft = drafts_mod.read_pending(repo, number)
@@ -940,6 +946,17 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                                              "added": gh.added_lines(f.get("patch")),
                                              "patch": f.get("patch") or ""}
                              for f in files}
+            if reuse_review:
+                # 저장된 작업 결과의 묶음 번호는 그때의 범위로 매긴 것이다.
+                delta = cached["payload"].get("_delta")
+            elif basis and basis["identity"]["head"] != sha and rcfg.get("incremental", True) and not full:
+                delta = incremental.delta(basis, files)
+                _log("  증분 검토 — %s 이후 바뀐 파일 %d/%d개 · 빠진 파일 %d개 · 이어받은 지적 %d건" % (
+                    delta["head"][:9], len(delta["changed"]), len(files),
+                    len(delta["removed"]), len(delta["findings"])))
+            else:
+                delta = None
+
             def progress(tag, coverage):
                 _log("  %s — 묶음 검토 %d/%d · 통합 %d/%d" % (
                     tag, coverage["completed"], coverage["planned"],
@@ -986,6 +1003,7 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                                           parallel=rcfg.get("parallel", True), ctx=ctx,
                                           mcp=mcp, batching=rcfg, progress=progress,
                                           previous_tasks=cached["payload"].get("_tasks") if reuse_review else None,
+                                          delta=delta,
                                           diff_cap=reviewer.diff_char_cap(
                                               rcfg.get("maxDiffLines")))
                 # 후속 지점 — 판정 단계는 빠진 관점을 메울 수 없고, 워크트리를 치우면
@@ -995,7 +1013,7 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                         meta, files, rcfg["agents"], cwd=wt, model=rcfg.get("model"),
                         max_turns=rcfg.get("maxTurns", 0), timeout=rcfg.get("timeoutSec") or 3600,
                         parallel=rcfg.get("parallel", True), ctx=ctx, mcp=mcp, batching=rcfg,
-                        progress=progress, previous_tasks=tasks,
+                        progress=progress, previous_tasks=tasks, delta=delta,
                         diff_cap=reviewer.diff_char_cap(rcfg.get("maxDiffLines"))))
                     if record:
                         followups.append(record)
@@ -1114,6 +1132,8 @@ def _process_pr(pr, cfg, state, force=False, mcp=None, force_size=False, rejudge
                 'created': (cached or {}).get('created', time.time()),
                 'ci': meta['_ci_evidence'], 'watchCI': False,
                 'waitingSince': (cached or {}).get('waitingSince', time.time())}
+    if basis and not incremental.complete(payload):
+        snapshot['basis'] = basis     # 이번 검토가 덜 끝났으면 다음 커밋은 마지막 완전한 리뷰에서 잇는다
     # 판정 — 리뷰어들의 결과를 놓고 event 와 지적별 게시 형태를 정한다.
     candidates = inline + demoted          # 이 순서가 판정에 넘기는 id 다
     verdict = {"event": "COMMENT", "reason": "", "guard": "", "placements": {}}
@@ -2064,6 +2084,9 @@ def _tick(cfg):
             _log("틱당 상한 %d건 도달 — 나머지는 다음 틱에" % cap)
             break
         _log("· %s#%s %s" % (pr["repo"], pr["number"], pr["title"][:50]))
+        if cfg_mod.held(cfg, pr["repo"], pr["number"]):
+            _log("  건너뜀 — 자동 리뷰 보류 (repos.hold)")
+            continue
         # PR 하나를 보는 동안만 그 PR 을 잠근다. 다른 PR 의 초안 게시는 그 사이에도
         # 들어올 수 있고, 들어와도 서로 다른 파일을 건드리므로 겹치지 않는다.
         with store.pr_lock(pr["repo"], pr["number"]) as owned:
@@ -2193,7 +2216,8 @@ def _review_requested(cfg, repo, number, options, state, shared):
         try:
             r = process_pr(pr, cfg, state, force=True, mcp=shared["mcp"],
                            force_size=bool(options.get("forceSize")),
-                           rejudge=bool(options.get("rejudge")))
+                           rejudge=bool(options.get("rejudge")),
+                           full=bool(options.get("full")))
         except (gh.GhError, worktree.WorktreeError, reviewer.ReviewError) as e:
             _log(_failure_line(pr, e, indent=""))
             store.log_run({"repo": repo, "number": number, "error": str(e)[:300],
@@ -2291,7 +2315,8 @@ def cmd_review(args, cfg):
     repo, number = _parse_target(args.target)
     options = {"rejudge": bool(getattr(args, "rejudge", False)),
                "agents": getattr(args, "agents", None), "note": getattr(args, "note", None),
-               "forceSize": bool(getattr(args, "force_size", False))}
+               "forceSize": bool(getattr(args, "force_size", False)),
+               "full": bool(getattr(args, "full", False))}
     _narrow(cfg, options["agents"], options["note"])   # 잘못된 리뷰어 이름은 줄 세우기 전에 거절한다
     if not store.acquire_lock():
         position = queue_mod.add(repo, number, options, front=getattr(args, "front", False))
@@ -2398,7 +2423,8 @@ def cmd_queue(args, cfg):
         options = item.get("options") or {}
         flags = " ".join(filter(None, ["--rejudge" if options.get("rejudge") else "",
                                        "--agents " + options["agents"] if options.get("agents") else "",
-                                       "--force-size" if options.get("forceSize") else ""]))
+                                       "--force-size" if options.get("forceSize") else "",
+                                       "--full" if options.get("full") else ""]))
         print("  %d. %s#%s  요청 %s  %s" % (index, item["repo"], item["number"], item.get("enqueuedAt") or "?", flags))
     return 0
 
@@ -2529,6 +2555,8 @@ def hold_reason(cfg, pr, me=None):
         return "본인 PR — 자동 리뷰하지 않습니다"
     if pr.get("isDraft") and (cfg.get("review") or {}).get("skipDrafts", True):
         return "초안(draft) PR — Ready for review 로 바뀌면 리뷰합니다 (review.skipDrafts)"
+    if cfg_mod.held(cfg, pr.get("repo"), pr.get("number")):
+        return "자동 리뷰 보류 — 직접 요청하면 리뷰합니다 (repos.hold)"
     return None
 
 
@@ -3417,6 +3445,7 @@ def main():
     r = sub.add_parser("review")
     r.add_argument("target")
     r.add_argument("--rejudge", action="store_true", help="동일 base/head의 코드 검토를 재사용하고 누락 검증·판정만 갱신")
+    r.add_argument("--full", action="store_true", help="직전 리뷰를 이어받지 않고 모든 파일을 다시 검토")
     r.add_argument("--agents", help="이번만 이 리뷰어들로 (쉼표 구분). 빠진 관점만 보완할 때")
     r.add_argument("--note", help="요약 본문 맨 위에 실을 안내 — 왜 또 리뷰가 올라왔는지")
     r.add_argument("--force-size", action="store_true",

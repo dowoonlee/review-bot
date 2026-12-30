@@ -606,6 +606,7 @@ Apple Development. 그 뒤 `./build.sh` 를 다시 돌리면 그 신원을 알�
 | `review-bot review … --agents <이름,이름>` | 이번만 그 리뷰어들로. 빠진 관점만 보완할 때 |
 | `review-bot review … --note "…"` | 요약 본문 맨 위에 안내를 답니다 — 왜 또 리뷰가 올라왔는지 |
 | `review-bot review … --rejudge` | 동일 base/head 의 검토를 재사용하고 누락 검증 · 최종 판정만 갱신 |
+| `review-bot review … --full` | 직전 리뷰를 이어받지 않고 모든 파일을 다시 검토 |
 | `review-bot review … --force-size` | 크기 상한을 무시하고 리뷰. 승인 제한은 그대로 |
 | `review-bot pause [사유]` / `resume` | 자동 리뷰 정지 / 재개 |
 
@@ -677,7 +678,7 @@ Apple Development. 그 뒤 `./build.sh` 를 다시 돌리면 그 신원을 알�
 
 | 키 | 기본 | 용도 |
 |---|---|---|
-| `repos` | `{}` | 감시할 저장소. `localPath` 를 주면 그 클론에서 worktree 를 뜹니다 (빠름). 없으면 봇이 캐시에 blobless clone 을 만듭니다. |
+| `repos` | `{}` | 감시할 저장소. `localPath` 를 주면 그 클론에서 worktree 를 뜹니다 (빠름). 없으면 봇이 캐시에 blobless clone 을 만듭니다. `hold: [123]` 에 적은 PR 은 자동 리뷰를 미룹니다 (`review` 로 직접 요청하면 봅니다). |
 | `post.dryRun` | `true` | `false` 로 바꿔야 실제로 게시합니다. |
 | `post.minSeverity` | `nit` | `suggestion` 으로 올리면 사소한 지적은 아예 버립니다. 반증을 통과한 설계 대안(altitude)은 예외로, 문턱과 무관하게 본문의 "설계 대안" 에 실립니다. |
 | `review.agents` | code-reviewer, security-reviewer, silent-failure-hunter | `~/.claude/agents/` 의 서브에이전트 이름. 하나 늘릴 때마다 리뷰 비용도 그만큼 늘어납니다. |
@@ -741,6 +742,12 @@ macOS · `claude` CLI · `gh` (인증 완료) · `git` · Python 3.9+ (표준 �
 단일 통합 검토는 세 관점의 결과를 읽지만 독립된 세 번의 통합 판단과 동일하지 않습니다.
 모든 관점의 독립 통합 판단이 필요하면 `integrationMode: "all"`을 쓰세요.
 중단 후 재실행은 처음부터 수행하며, 완료 묶음의 재개 캐시는 아직 없습니다.
+
+새 커밋이 올라오면 **직전 리뷰 이후 diff 가 바뀐 파일만** 다시 묶어 검토합니다. 나머지 파일의
+지적은 이어받아 현재 코드로 다시 반증하고, 통합 검토와 실행 검증은 매번 새로 합니다. 통합 검토는
+바뀐 코드의 호출부를 PR 전체에서 확인하지만, 바뀌지 않은 파일을 모두 다시 읽는 것만큼 촘촘하지는
+않습니다. 다음 경우에는 전체를 봅니다: base 커밋·리뷰어·역할 정의·모델·리뷰 프롬프트가 바뀜,
+이어받을 완전한 리뷰가 없음, 같은 커밋을 다시 요청함, `--full`, `review.incremental: false`.
 
 GitHub API에서 patch가 빠지거나 잘렸으면 고정된 base/head의 merge-base diff로
 복원합니다. 외부 diff driver와 textconv는 실행하지 않습니다. 파일 목록이 불완전하면
