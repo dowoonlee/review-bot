@@ -769,12 +769,20 @@ class RejudgeTests(unittest.TestCase):
         self.assertEqual(self.judge.call_args.args[1]['runtime']['impactRequirements'][1]['path'], 'checkout.html')
 
     def test_new_decision_does_not_copy_previous_verdict_or_publish(self):
-        self.pro_checkpoint()
+        self.pro_checkpoint(coverage={'complete': True, 'planned': 1, 'completed': 1,
+                                    'integrationPlanned': 0, 'integrationCompleted': 0})
         self.process()
         self.assertEqual(self.judge.call_count, 1)
         self.judge.return_value = {'event': 'COMMENT', 'reason': 'new decision', 'placements': {}}
         self.stack.enter_context(mock.patch.object(store, 'DRAFTS', self.temp.name))
         self.cfg['notify'] = {'enabled': False}
+        self.prepare.side_effect = None
+        self.prepare.return_value = (self.temp.name, 'head', self.temp.name, 'ref')
+        self.stack.enter_context(mock.patch.object(worktree, 'complete_patches', return_value=[FILE]))
+        self.stack.enter_context(mock.patch.object(worktree, 'cleanup', return_value=[]))
+        self.stack.enter_context(mock.patch.object(self.bot['impact'], 'discover', return_value=[]))
+        self.stack.enter_context(mock.patch.object(self.bot['impact'], 'additions', return_value=[]))
+        self.stack.enter_context(mock.patch.object(runtime, 'refresh_evidence', return_value=(copy.deepcopy(GOOD), False)))
         result = self.bot['process_pr']({'repo': 'o/r', 'number': 1, '_freshDecision': True},
                                         self.cfg, {}, force=True, rejudge=True)
         self.assertEqual(result['cache'], {'review': True, 'runtime': True, 'decision': False})

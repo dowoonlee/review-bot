@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import time
 
-from lib import store, config, agents, validation
+from lib import store, config, agents, validation, policy
 
 
 # 무엇을 검토하는지가 아니라 어떻게 돌리는지만 정하는 설정.
@@ -74,6 +74,76 @@ def load(repo, number, expected=None):
             value['_reuse'] = reuse
         return value
     except (OSError, ValueError):
+        return None
+
+
+def refresh_review(repo, number, expected):
+    """Explicitly retain completed code analysis, never runtime or decision evidence.
+
+    Unlike automatic load(), the caller chooses to preserve the old analysis
+    across implementation-hash changes. Its nonempty criteria fingerprint still
+    pins the reading roles, models, prompt and review configuration.
+    """
+    try:
+        value = json.loads(_path(repo, number).read_text())
+        if not isinstance(value, dict) or value.get('repo') != repo or value.get('number') != number:
+            return None
+        original = value.get('identity')
+        if not isinstance(original, dict) or any(
+                not original.get(k) or not expected.get(k) or original[k] != expected[k]
+                for k in ('head', 'base', 'account', 'criteria')):
+            return None
+        if not isinstance(original.get('review'), str) or not original['review'].strip():
+            return None
+        # Partial .progress snapshots are never a substitute for a completed review.
+        if value.get('stage') is not None:
+            return None
+        files = value.get('files')
+        payload = value.get('payload')
+        if (not isinstance(files, list) or not files
+                or any(not isinstance(f, dict) or not isinstance(f.get('filename'), str)
+                       or not f['filename'].strip() for f in files)
+                or not isinstance(payload, dict) or payload.get('errors')):
+            return None
+        coverage = payload.get('coverage')
+        if not isinstance(coverage, dict):
+            return None
+        counters = ('planned', 'completed', 'integrationPlanned', 'integrationCompleted')
+        if (any(type(coverage.get(k)) is not int or coverage[k] < 0 for k in counters)
+                or coverage['planned'] != coverage['completed']
+                or coverage['integrationPlanned'] != coverage['integrationCompleted']):
+            return None
+        unavailable = coverage.get('unavailable') or []
+        if not isinstance(unavailable, list) or any(not isinstance(item, dict) for item in unavailable):
+            return None
+        if coverage.get('complete') is not True and not unavailable:
+            return None
+        # The current policy must independently establish every binary artifact;
+        # a saved judge's artifactEvidence mapping alone is not proof.
+        if policy.coverage_block(payload):
+            return None
+        findings = payload.get('findings')
+        if not isinstance(findings, list):
+            return None
+        for finding in findings:
+            if not isinstance(finding, dict):
+                return None
+            verify = finding.get('_verify')
+            if (any(not isinstance(finding.get(k), str) or not finding[k].strip()
+                    for k in ('path', 'title', 'body'))
+                    or finding.get('severity') not in config.SEVERITY_ORDER
+                    or (finding.get('line') is not None
+                        and (type(finding['line']) is not int or finding['line'] <= 0))
+                    or not isinstance(verify, dict) or verify.get('error')
+                    or verify.get('verdict') != 'TRUE_POSITIVE'
+                    or verify.get('impact') not in ('concrete', 'maintainability', 'presentation')
+                    or not isinstance(verify.get('reason'), str) or not verify['reason'].strip()
+                    or type(verify.get('confidence')) is not int
+                    or not 0 <= verify['confidence'] <= 100):
+                return None
+        value['_reuse'] = dict(review=True, runtime=False, decision=False)
+        return value
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return None
 
 

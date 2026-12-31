@@ -1,5 +1,6 @@
 import copy
 import unittest
+from unittest import mock
 
 from lib import checkpoints, config
 
@@ -27,6 +28,18 @@ class CacheLayerTests(unittest.TestCase):
                 self.assertNotEqual(value['decision'], self.original['decision'])
                 self.assertEqual(value['runtime'] == self.original['runtime'], part != 'runtime')
                 self.assertEqual(value['review'] == self.original['review'], part != 'review')
+
+    def test_criteria_snapshots_reject_later_reading_role_or_config_changes(self):
+        self.cfg['review']['agents'] = ['code-reviewer']
+        with mock.patch.object(checkpoints.agents, 'role', return_value='original reading role'):
+            snapshot = checkpoints.identity(self.meta, self.cfg, 'me')
+            changed_cfg = copy.deepcopy(self.cfg)
+            changed_cfg['review']['model'] = 'different-reading-model'
+            changed_model = checkpoints.identity(self.meta, changed_cfg, 'me')
+        with mock.patch.object(checkpoints.agents, 'role', return_value='changed reading role'):
+            changed_role = checkpoints.identity(self.meta, self.cfg, 'me')
+        self.assertNotEqual(snapshot['criteria'], changed_role['criteria'])
+        self.assertNotEqual(snapshot['criteria'], changed_model['criteria'])
 
     def test_judgment_changes_when_ci_or_execution_evidence_changes(self):
         key = checkpoints.judgment_key(self.original, {'runtime': {'status': 'complete'}}, [], {'state': 'pending'})

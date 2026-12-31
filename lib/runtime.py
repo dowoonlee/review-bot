@@ -2043,6 +2043,36 @@ def _checked_plan(meta, files, cwd, cfg, requirements, previous, status, directo
     own mistake, would otherwise spend a whole container run to learn nothing new.
     """
     feedback, cost = None, 0
+    refresh = meta.get('_evidenceRefresh')
+    if refresh:
+        try:
+            if meta.get('_runtime_retry'):
+                raise ExecutionError('실행 실패 원인에 맞춰 저장된 계획을 보완해야 합니다')
+            plan = copy.deepcopy(refresh.get('acceptedPlan') or (previous or {}).get('plan'))
+            if not plan:
+                raise ExecutionError('저장된 실행 계획이 없습니다')
+            extensions.add_checks(plan, files, cwd)
+            plan, required = validation.preserve(plan, previous)
+            _check_plan(plan, files, cwd, cfg)
+            gaps = impact.plan_gaps(plan, meta.get('_impact') or [])
+            if gaps:
+                raise ExecutionError('필수 회귀 검증 계획 누락: ' + ', '.join(gaps))
+            if validation.repeated_plan_failures(plan, previous):
+                raise ExecutionError('저장된 실행 계획의 명령 오류를 보완해야 합니다')
+            return plan, required, 0
+        except (ExecutionError, validation.ContractError) as exc:
+            # Refresh may repair a rejected saved plan once, not start a full review.
+            if refresh.get('repairAttempted'):
+                raise ExecutionError('실행 계획의 저비용 보완 1회를 소진했습니다: ' + str(exc))
+            refresh['repairAttempted'] = True
+            request = dict(meta, _plan_feedback=str(exc), _priorPlan=(previous or {}).get('plan'))
+            plan = _plan(request, files, cwd, cfg, requirements=requirements)
+            plan, required = validation.preserve(plan, previous)
+            _check_plan(plan, files, cwd, cfg)
+            gaps = impact.plan_gaps(plan, meta.get('_impact') or [])
+            if gaps or validation.repeated_plan_failures(plan, previous):
+                raise ExecutionError('보완한 실행 계획이 필수 검증을 충족하지 않습니다')
+            return plan, required, plan.get('_meta', {}).get('cost_usd') or 0
     extra = meta.get('_impactFollowUp')
     replay = (previous or {}).get('replayPlan') if meta.get('_impactEnabled') and not meta.get('_runtime_retry') else None
     extend = (extra and not any(row['browser'] for row in extra)
@@ -2161,7 +2191,9 @@ def _collect_once(meta, files, cwd, cfg, progress=None, env=None, previous=None,
                 'changedFiles': [f.get('filename') for f in files if f.get('filename')],
                 'requiredChecks': obligations.required_checks(files, cwd, images.enabled(cfg)),
                 'requirements': validation.obligations(previous),
-                'impactRequirements': meta.get('_impact') or []}
+                'impactRequirements': meta.get('_impact') or [],
+                'baseSha': meta.get('baseRefOid'),
+                'executionConfig': _execution_config(cfg)}
     container = None
     def status(message):
         if progress:
@@ -2177,6 +2209,7 @@ def _collect_once(meta, files, cwd, cfg, progress=None, env=None, previous=None,
             plan = copy.deepcopy(fixed_plan)
             extensions.add_checks(plan, files, cwd)
             plan, evidence['requirements'] = validation.preserve(plan, previous)
+            _check_plan(plan, files, cwd, cfg)
         else:
             status('실행 검증 계획')
             plan, evidence['requirements'], evidence['cost_usd'] = _checked_plan(
@@ -2201,18 +2234,31 @@ def _collect_once(meta, files, cwd, cfg, progress=None, env=None, previous=None,
                                   'summary': plan['visualCiReason'], 'checks': plan['visualCiChecks']}
         previous = previous or {}
         old_plan = previous.get('plan') or {}
-        same_environment = all(plan.get(k, default) == old_plan.get(k, default)
-                               for k, default in (('setup', ''), ('services', []), ('databaseSetup', '')))
-        visual_reused = (previous.get('visual', {}).get('status') == 'passed' and
-                         same_environment and
-                         previous.get('visual', {}).get('complete') and
-                         all(plan.get(k) == old_plan.get(k) for k in ('browser', 'start', 'scenarios')) and
-                         bool(previous.get('screenshotArtifacts')) and
-                         all(Path(p).is_file() for p in previous['screenshotArtifacts']))
+        same_environment = (
+            previous.get('sha') == meta['headRefOid']
+            and all(plan.get(k, default) == old_plan.get(k, default)
+                    for k, default in (('setup', ''), ('services', []), ('databaseSetup', '')))
+            and (previous.get('executionConfig') is None or
+                 previous['executionConfig'] == _execution_config(cfg)))
+        if meta.get('_evidenceRefresh') and previous.get('executionConfig') is None:
+            same_environment = same_environment and meta['_evidenceRefresh'].get('environmentMatches', False)
+        visual_failure = (
+            bool(meta.get('_evidenceRefresh')) and previous.get('visual', {}).get('status') == 'failed'
+            and previous.get('browser', {}).get('status') == 'failed'
+            and validation.failure_kind(previous['browser'], browser=True) == 'test')
+        visual_pass = (previous.get('visual', {}).get('status') == 'passed'
+                       and previous.get('visual', {}).get('complete')
+                       and bool(previous.get('screenshotArtifacts'))
+                       and all(Path(p).is_file() for p in previous['screenshotArtifacts']))
+        visual_reused = ((visual_pass or visual_failure) and same_environment and
+                         all(plan.get(k) == old_plan.get(k) for k in ('browser', 'start', 'scenarios')))
         if visual_reused and not visual_ci:
-            evidence.update(visual=previous['visual'], screenshots=previous['screenshotArtifacts'],
-                            screenshotArtifacts=previous['screenshotArtifacts'],
+            evidence.update(visual=previous['visual'],
+                            screenshots=previous.get('screenshotArtifacts') or previous.get('screenshots', []),
+                            screenshotArtifacts=previous.get('screenshotArtifacts', []),
                             impactCaptures=previous.get('impactCaptures', []))
+            if previous.get('browser'):
+                evidence['browser'] = copy.deepcopy(previous['browser'])
         outcomes = {validation.check_id(t): t for t in previous.get('tests', [])}
         def prepare():
             nonlocal container
@@ -2237,7 +2283,8 @@ def _collect_once(meta, files, cwd, cfg, progress=None, env=None, previous=None,
             stale = old and not old.get('image') and old.get('failureKind') == 'test'
             kind = validation.failure_kind({k: v for k, v in old.items() if k != 'failureKind'} if stale else old,
                                            setup=old_plan.get('setup', '')) if old else None
-            if old and same_environment and old.get('status') == 'failed' and kind == 'test':
+            same_check = old and _same_check(test, old)
+            if old and same_environment and same_check and old.get('status') == 'failed' and kind == 'test':
                 kept = dict(old, **test, reused=True)
                 if old.get('id') in unstarted or (old.get('baseline') or {}).get('failureKind') in (
                         'plan', 'infrastructure', 'environment'):
@@ -2249,12 +2296,12 @@ def _collect_once(meta, files, cwd, cfg, progress=None, env=None, previous=None,
                 evidence['tests'].append(kept)
                 continue
             new_impacts = {c for c in test.get('covers', []) if c.startswith('reg-')} - set((old or {}).get('covers', []))
-            if (old and same_environment and not new_impacts and validation.satisfied(old)
+            if (old and same_environment and same_check and not new_impacts and validation.satisfied(old)
                     and old.get('impactCases') == test.get('impactCases')
                     and old.get('source') != 'ci' and old.get('report') == test.get('report')):
                 evidence['tests'].append(dict(old, **test, reused=True))
                 continue
-            if (fixed_plan is not None and old and old.get('status') == 'baseline' and
+            if (fixed_plan is not None and old and same_environment and same_check and old.get('status') == 'baseline' and
                     old.get('command') == test.get('command') and old.get('report') == test.get('report')):
                 # Untouched by the follow-up: the same command on the same head and base.
                 evidence['tests'].append(dict(old, **test, reused=True))
@@ -2513,25 +2560,182 @@ def collect(meta, files, cwd, cfg, progress=None, env=None, previous=None):
     return evidence
 
 
+def _execution_config(cfg):
+    """Execution inputs only: model, retry and approval policy do not invalidate facts."""
+    defaults = {'image': DEFAULT_IMAGE, 'memory': '6g', 'cpus': 4,
+                'browserLocale': 'ko-KR', 'caBundle': None, 'imageBuild': {}}
+    return {key: copy.deepcopy(cfg.get(key, default)) for key, default in defaults.items()}
+
+
+def _same_check(spec, result):
+    # An id names an obligation, not an executable. A repaired command must really run.
+    fields = ('command', 'report', 'image', 'covers', 'impactCases', 'scopeChecks',
+              'artifactPaths', 'nativeArtifact', 'ciChecks', 'ciReason', 'requires')
+    if any(spec.get(key) != result.get(key) for key in fields):
+        return False
+    if spec.get('required', True) != result.get('required', True):
+        return False
+    if spec.get('requiredCases') != result.get('requiredCases'):
+        # preserve() may have learned the full executed scope from an older report.
+        if result.get('requiredCases') or not result.get('cases'):
+            return False
+        expected = validation.required_cases(dict(result, requiredCases=spec.get('requiredCases')))
+        if not expected <= {case['id'] for case in result['cases'] if validation.executed(case)}:
+            return False
+    return True
+
+
+def _refresh_environment(previous, meta, cwd, cfg, plan):
+    if previous.get('executionConfig') is not None:
+        return previous['executionConfig'] == _execution_config(cfg)
+    # Legacy checkpoints have no config snapshot. Confirm only recorded toolchains,
+    # without probing Docker or guessing that a missing image means the default.
+    local = [t for t in previous.get('tests', []) if t.get('source') != 'ci']
+    if not local and not plan.get('visualApplicable'):
+        return True
+    recorded = previous.get('image') or {}
+    if not isinstance(recorded, dict):
+        return False
+    version = repository_playwright(cwd, meta['headRefOid'])
+    configured = cfg.get('image', DEFAULT_IMAGE)
+    if recorded.get('source') == 'repository':
+        if not version or recorded.get('image') != PLAYWRIGHT_IMAGE % version or recorded.get('playwright') != version:
+            return False
+    elif recorded.get('source') == 'config':
+        tagged = re.search(r'playwright:v(\d+\.\d+\.\d+)', configured)
+        if (recorded.get('image') != configured or
+                recorded.get('playwright') != (tagged.group(1) if tagged else BROWSER_VERSION) or
+                recorded.get('repositoryPlaywright') != version):
+            return False
+    else:
+        return False
+    # CA trust is used only while installing dependencies, before network isolation.
+    # An already executed local check is not weakened by that bootstrap setting.
+    # imageBuild policy is checked per image item below, not against unrelated tests.
+    tools = repository_tools(cwd, meta['headRefOid'])
+    packages = required_test_tools(cwd, meta['headRefOid'], plan)
+    if packages:
+        tools['testPackages'] = packages
+    return (previous.get('tools') or {}) == tools and bool(previous.get('toolchain'))
+
+
+def refresh_evidence(meta, files, cwd, cfg, previous):
+    """Re-evaluate retained facts against today's guards, without planning or execution."""
+    if not previous or previous.get('sha') != meta.get('headRefOid'):
+        raise ExecutionError('실행 근거의 head가 현재 고정 head와 다릅니다')
+    if previous.get('baseSha') and previous['baseSha'] != meta.get('baseRefOid'):
+        raise ExecutionError('실행 근거의 base가 현재 고정 base와 다릅니다')
+    evidence = validation.reclassify(copy.deepcopy(previous))
+    plan = copy.deepcopy(evidence.get('plan'))
+    marker = {'environmentMatches': False}
+    meta['_evidenceRefresh'] = marker
+    if not isinstance(plan, dict):
+        marker['planError'] = '저장된 실행 계획이 없습니다'
+        return evidence, True
+    marker['environmentMatches'] = _refresh_environment(evidence, meta, cwd, cfg, plan)
+    changed = [f['filename'] for f in files if f.get('filename')]
+    if evidence.get('changedFiles') is not None and set(evidence['changedFiles']) != set(changed):
+        marker['environmentMatches'] = False
+    try:
+        extensions.add_checks(plan, files, cwd)
+        plan, required = validation.preserve(plan, evidence)
+        _check_plan(plan, files, cwd, cfg)
+        if visual_required_paths(files) and not plan['visualApplicable']:
+            raise ExecutionError('UI 변경의 화면 검증을 생략할 수 없습니다')
+        if plan['visualApplicable'] and (not plan['browser'].strip() or not plan['scenarios']):
+            raise ExecutionError('화면 검증 시나리오가 없습니다')
+        gaps = impact.plan_gaps(plan, meta.get('_impact') or impact.retained(evidence))
+        if gaps:
+            raise ExecutionError('필수 회귀 검증 계획 누락: ' + ', '.join(gaps))
+    except (ExecutionError, validation.ContractError) as exc:
+        marker['planError'] = str(exc)
+        return evidence, True
+    marker['acceptedPlan'] = copy.deepcopy(plan)
+    evidence.update(plan=plan, requirements=required,
+                    requiredChecks=obligations.required_checks(files, cwd, images.enabled(cfg)),
+                    visualRequiredBy=visual_required_paths(files),
+                    changedFiles=[f['filename'] for f in files if f.get('filename')])
+    evidence.update({key: plan[key] for key in ('testsApplicable', 'visualApplicable', 'scenarios')})
+    evidence['impactRequirements'] = impact.merge(impact.retained(evidence), meta.get('_impact'))
+    old = {validation.check_id(t): t for t in evidence.get('tests', [])}
+    results = []
+    invalidated = False
+    for spec in plan['tests']:
+        result = old.get(validation.check_id(spec))
+        reusable = (result and _same_check(spec, result) and
+                    (result.get('source') == 'ci' or marker['environmentMatches']) and
+                    not (spec.get('image') and evidence.get('executionConfig') is None))
+        if reusable:
+            results.append(dict(result, **spec))
+        else:
+            invalidated = True
+            results.append(dict(spec, status='not_run'))
+    if invalidated:
+        evidence['retainedTests'] = copy.deepcopy(evidence.get('tests') or [])
+    evidence['tests'] = results
+    if not marker['environmentMatches'] and plan['visualApplicable']:
+        invalidated = True
+        evidence['visual'] = {'status': 'not_run'}
+    if invalidated:
+        evidence.pop('impactProofs', None)
+    evidence = refresh_ci(evidence, meta)
+    scoped = scoped_baselines(evidence['tests'])
+    needs = bool(plan.get('limitations'))
+    for test in evidence['tests']:
+        if test.get('id') in scoped or validation.satisfied(test) or obligations.unbuilt_image(test):
+            continue
+        kind = validation.failure_kind(test, setup=plan.get('setup', ''))
+        if not test.get('required', True) and (
+                kind in ('plan', 'infrastructure', 'environment') or validation.format_only_failure(test)):
+            continue
+        if test.get('status') == 'failed' and kind == 'test':
+            continue  # A measured product defect already supports REQUEST_CHANGES.
+        needs = True
+    if plan['visualApplicable']:
+        visual = evidence.get('visual') or {}
+        browser = evidence.get('browser') or {}
+        product_failure = (visual.get('status') == 'failed' and
+                           browser.get('status') == 'failed' and
+                           validation.failure_kind(browser, browser=True) == 'test')
+        complete = (visual.get('status') == 'passed' and visual.get('complete') and
+                    (visual.get('source') == 'ci' or bool(evidence.get('screenshots'))))
+        if not complete and not product_failure:
+            needs = True
+    if evidence.get('impactRequirements') and any(
+            status == '미확인' for _, status in impact.outcomes(evidence)):
+        needs = True
+    # Old container/setup errors do not survive when all current obligations have
+    # retained outcomes. Never relabel a command or a screen itself as passed.
+    if not needs:
+        evidence['status'] = 'complete'
+        evidence['limitations'] = list(plan.get('limitations') or [])
+    return evidence, needs
+
+
 def refresh_ci(evidence, meta):
     """Fill missing execution evidence from explicitly mapped checks, on this exact head."""
     updated = json.loads(json.dumps(evidence))
     plan = updated.get('plan')
     if not plan or updated.get('sha') != meta.get('headRefOid'):
         return updated
-    old = {t['command']: t for t in updated.get('tests', [])}
+    old = {validation.check_id(t): t for t in updated.get('tests', [])}
     tests = []
     for spec in plan.get('tests', []):
-        test = old.get(spec['command'])
+        test = old.get(validation.check_id(spec))
+        if test and not _same_check(spec, test):
+            test = None
         # A real local failure remains evidence even when another CI check is green.
-        if test and test.get('source') != 'ci':
+        if test and test.get('source') != 'ci' and (
+                test.get('status') not in ('not_run', 'incomplete') or not ci_replaces(meta, spec)):
             tests.append(test)
         elif ci_replaces(meta, spec):
             tests.append(dict(spec, status='passed', source='ci'))
         else:
             tests.append(dict(spec, status='not_run'))
     updated['tests'] = tests
-    if ci_covers(meta, plan.get('visualCiChecks'), plan.get('visualCiReason')):
+    if (ci_covers(meta, plan.get('visualCiChecks'), plan.get('visualCiReason')) and
+            not (updated.get('visual', {}).get('status') == 'failed' and
+                 updated.get('visual', {}).get('source') != 'ci')):
         updated['visual'] = {'status': 'passed', 'complete': True, 'source': 'ci',
                              'checks': plan['visualCiChecks'], 'summary': plan['visualCiReason']}
     elif updated.get('visual', {}).get('source') == 'ci':
