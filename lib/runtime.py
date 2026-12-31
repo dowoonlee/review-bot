@@ -6,6 +6,9 @@ Dependency installation has network access; execution is disconnected afterwards
 An optional disposable Postgres shares only that disconnected network namespace.
 """
 import copy
+from contextlib import contextmanager
+import fcntl
+import os
 import json
 import hashlib
 from pathlib import Path
@@ -194,7 +197,7 @@ def evidence_block(meta, for_judge=False):
 
 def _prompt_evidence(evidence):
     """Keep complete case reports on disk; bound repeated model inputs for broad suites."""
-    compact = json.loads(json.dumps(evidence))
+    compact = json.loads(json.dumps(validation.reclassify(evidence)))
     compact.pop('plan', None)
     compact.pop('requirements', None)
     tests = list(compact.get('tests') or [])
@@ -211,7 +214,7 @@ def _prompt_evidence(evidence):
         passed = {c['id'] for c in cases if c['status'] == 'passed'}
         test['requiredMissingCount'] = len(required - passed)
         selected = sorted(cases, key=lambda c: (c['status'] == 'passed', c['id'] not in required))[:40]
-        test['cases'] = [{k: v for k, v in c.items() if k not in ('message', 'baselineMessage')} for c in selected]
+        test['cases'] = [{k: v for k, v in c.items() if k not in ('message', 'baselineMessage', 'traceback')} for c in selected]
         test['casesOmitted'] = len(cases) - len(selected)
     return compact
 
@@ -222,12 +225,18 @@ def scoped_baselines(tests):
               and t.get('source') != 'ci' and validation.satisfied(t) and not t.get('scopeChecks')
               and (t.get('requiredCases') or all(c.get('status') == 'passed' for c in t.get('cases', [])))}
     return {t['id']: [passed[i] for i in t['scopeChecks']] for t in tests
-            if t.get('id') and t.get('status') == 'baseline' and t.get('failureKind', 'test') == 'test'
-            and not t.get('cases') and not t.get('requiredCases') and t.get('scopeChecks')
+            if t.get('id') and (
+                (t.get('status') == 'baseline' and t.get('failureKind', 'test') == 'test' and not t.get('cases'))
+                or (t.get('status') in ('failed', 'not_run', 'baseline')
+                    and t.get('failureKind') in ('infrastructure', 'environment')))
+            and not any(c.get('status') == 'failed' for c in t.get('cases') or [])
+            and not t.get('requiredCases') and t.get('scopeChecks')
             and all(i in passed for i in t['scopeChecks'])}
 
 
 def approval_block(evidence):
+    if evidence:
+        validation.reclassify(evidence)
     if evidence and evidence.get('impactRequirements'):
         gaps = [r['path'] + ' (' + status + ')' for r, status in impact.outcomes(evidence)
                 if status in ('실패', '미확인')]
@@ -259,12 +268,16 @@ def approval_block(evidence):
     # An optional command that selected nothing or could not run (plan error) verified
     # nothing and signals nothing about the product; it is reported, not blocking.
     # Neither is an optional formatter check that found unformatted files.
+    scoped = scoped_baselines(tests)
     blocked = []
     for test in tests:
+        if test.get('id') in scoped:
+            continue
         if test.get('status') in ('passed', 'baseline') or obligations.unbuilt_image(test):
             continue
         if not test.get('required', True) and (
-                test.get('failureKind') == 'plan' or validation.format_only_failure(test)):
+                test.get('failureKind') in ('plan', 'infrastructure', 'environment')
+                or validation.format_only_failure(test)):
             continue
         if test.get('nativeArtifact') and test.get('status') == 'not_run':
             blocked.append('%s — %s' % (test['nativeArtifact'], test.get('scopeReason') or test['name']))
@@ -278,8 +291,9 @@ def approval_block(evidence):
     # the original). When the original command fails identically on base and the
     # rewrite passes, the check has its evidence; the original says nothing about this PR.
     passed_names = {t.get('name') for t in tests if t.get('required', True) and validation.satisfied(t)}
-    scoped = scoped_baselines(tests)
     for test in tests:
+        if test.get('id') in scoped:
+            continue
         if not test.get('required', True) or obligations.unbuilt_image(test):
             continue
         if (test.get('status') == 'baseline' and not test.get('cases') and
@@ -367,6 +381,22 @@ def parse_junit(data):
             detail = failure.get('type', '') + '\n' + validation.without_incidentals(message)
             row['errorType'] = failure.get('type', '')
             row['message'] = message[:1500]
+            row['failurePhase'] = 'setup' if failure.tag == 'error' else 'call'
+            trace = failure.text or ''
+            if len(trace) > 12000:
+                # SQLAlchemy may put the generated frame in the middle of a large
+                # exception chain. Keep every application frame, not just the tail.
+                frames = '\n'.join(line for line in trace.splitlines()
+                                   if re.search(r'\.py:\d+(?::|\b)|File ["\'].*\.py["\'], line \d+', line)
+                                   and not re.search(r'site-packages/|^/(?:usr|opt)/', line.lstrip()))
+                head = trace[:4000].rsplit('\n', 1)[0]
+                tail = trace[-4000:]
+                if trace[-4001] != '\n':
+                    tail = tail.partition('\n')[2]
+                if len(frames) > 4000:
+                    frames = frames[-4000:].partition('\n')[2]
+                trace = head + '\n[traceback truncated; application frames]\n' + frames + '\n' + tail
+            row['traceback'] = trace
             row['failure'] = hashlib.sha256(detail.encode()).hexdigest()
         cases.append(row)
         groups.setdefault(identity, []).append(row)
@@ -454,12 +484,22 @@ def _test(container, spec, cfg):
                 retry['status'] = 'passed'  # Its only failures were the restored cases.
             retry['cases'] = kept
         result = retry
-    if result['status'] != 'passed':
-        result['failureKind'] = validation.failure_kind(result, setup=container.setup_script)
+    validation.reclassify({'plan': {'setup': container.setup_script}, 'tests': [result]})
     return result
 
 
 def _run_test(container, spec, cfg, environment=None):
+    with _test_memory(container, spec) as policy:
+        if policy and policy.get('status') == 'unavailable':
+            return dict(spec, status='not_run', failureKind='infrastructure', exitCode=None,
+                        output=policy['reason'], resourcePolicy=policy)
+        result = _execute_test(container, spec, cfg, environment)
+        if policy:
+            result['resourcePolicy'] = policy
+        return result
+
+
+def _execute_test(container, spec, cfg, environment=None):
     environment = {**obligations.test_environment(spec, container.environment), **(environment or {})}
     command = _with_probe_cleanup(spec['command'])
     result = container.shell(command, cfg.get('testTimeoutSec', 900), check=False, environment=environment or None,
@@ -511,6 +551,8 @@ def compare_cases(head, base):
     """
     if head.get('reportError') or base.get('reportError'):
         return
+    if any(validation.failure_kind(dict(result, status='failed')) != 'test' for result in (head, base)):
+        return
     if not head.get('cases') and not base.get('cases'):
         _compare_outputs(head, base)
         return
@@ -529,7 +571,7 @@ def compare_cases(head, base):
         old = previous.get(case['id']) or {}
         # A tool or module the sandbox lacks fails on base too, but that is the bot's
         # environment, not a broken base: it stays a failure so the setup gets repaired.
-        if validation.missing_tool(case):
+        if validation.missing_tool(case) or case.get('probeFailure') or old.get('probeFailure'):
             continue
         if not case.get('ambiguousId') and not old.get('ambiguousId') and old.get('status') == 'failed':
             case['status'] = 'baseline'
@@ -658,6 +700,8 @@ def _compare_outputs(head, base):
     """
     if not base.get('exitCode'):
         return
+    if any(validation.failure_kind(dict(result, status='failed')) != 'test' for result in (head, base)):
+        return
     command = (head.get('command') or '').split('&&')[-1]
     if (re.search(r'(?:^|\s)ruff\s+format\s+[^;&|]*--check\b', command)
             and 'Would reformat: ' in (head.get('output') or '')):
@@ -762,6 +806,131 @@ def repository_context(files, cwd, image_build=False):
             'testConfiguration': test_config[:80],
             'browserAssets': assets[:60],
             'ciWorkflows': sorted(p for p in tracked if p.startswith('.github/workflows/'))[:30]}
+
+
+_GIB = 1024 ** 3
+_NODE_HEAP = re.compile(r'--max[-_]old[-_]space[-_]size(?:=|\s+)(\d+)')
+
+
+def _node_heap(container, command):
+    """Read the selected repository script; never replace its heap flags or command."""
+    direct = max((int(m[1]) for m in _NODE_HEAP.finditer(command)), default=0)
+    if not re.search(r'\b(?:type[-:]?check|tsc)\b', command):
+        return direct
+    directories = re.findall(r'(?:^|&&|\n)\s*cd\s+([^\s;&]+)', command)
+    directory = '/work'
+    for part in directories:
+        directory = str(Path(directory) / shlex.split(part)[0])
+    result = container.command(['docker', 'exec', '-w', directory, container.name,
+                                'python3', '-c',
+                                'import json; print(json.dumps(json.load(open("package.json")).get("scripts", {})))'],
+                               15, check=False, stage='저장소 Node 메모리 설정 확인')
+    if result['exitCode']:
+        return direct
+    scripts = json.loads(result['output'])
+    pending = re.findall(r'\b(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?([\w:-]+)', command)
+    visited = set()
+    while pending:
+        name = pending.pop()
+        if name in visited:
+            continue
+        visited.add(name)
+        script = scripts.get(name, '')
+        direct = max(direct, max((int(m[1]) for m in _NODE_HEAP.finditer(script)), default=0))
+        pending.extend(re.findall(r'\b(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?([\w:-]+)', script))
+    return direct
+
+
+def _resource_json(args):
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=20)
+    if proc.returncode:
+        raise ExecutionError('컨테이너 메모리 용량을 확인하지 못했습니다: ' + proc.stderr[-500:])
+    return json.loads(proc.stdout)
+
+
+def _host_memory():
+    if os.uname().sysname == 'Darwin':
+        proc = subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, text=True, timeout=5)
+        pages = subprocess.run(['vm_stat'], capture_output=True, text=True, timeout=5)
+        if proc.returncode or pages.returncode:
+            raise ExecutionError('호스트 메모리 여유를 확인하지 못했습니다')
+        page_size = int(re.search(r'page size of (\d+) bytes', pages.stdout)[1])
+        available = sum(int(re.search(r'^Pages ' + name + r':\s+(\d+)', pages.stdout, re.M)[1])
+                        for name in ('free', 'inactive', 'speculative')) * page_size
+        return int(proc.stdout), available
+    memory = dict(re.findall(r'^(\w+):\s+(\d+)\s+kB', Path('/proc/meminfo').read_text(), re.M))
+    return int(memory['MemTotal']) * 1024, int(memory['MemAvailable']) * 1024
+
+
+def _memory_snapshot(name):
+    docker_total = int(_resource_json(['docker', 'info', '--format', '{{json .MemTotal}}']))
+    host_total, host_available = _host_memory()
+    proc = subprocess.run(['docker', 'ps', '-q'], capture_output=True, text=True, timeout=20)
+    if proc.returncode:
+        raise ExecutionError('동시 컨테이너 자원을 확인하지 못했습니다')
+    ids = proc.stdout.split()
+    running = _resource_json(['docker', 'inspect', *ids]) if ids else []
+    current, others = None, 0
+    for item in running:
+        memory = int(item['HostConfig']['Memory'])
+        if item['Name'].lstrip('/') == name:
+            current = item['HostConfig']
+        elif not memory:
+            raise ExecutionError('메모리 무제한 동시 컨테이너가 있어 안전한 증설 용량을 정할 수 없습니다')
+        else:
+            others += memory
+    if current is None:
+        raise ExecutionError('검증 컨테이너의 메모리 한도를 확인하지 못했습니다')
+    total = min(docker_total, host_total)
+    reserve = max(2 * _GIB, total // 5)
+    host_growth = max(0, host_available - max(2 * _GIB, host_total // 5))
+    return current, max(0, min(total - reserve - others, current['Memory'] + host_growth))
+
+
+@contextmanager
+def _test_memory(container, spec):
+    """Bounded, serialized admission; leave host/VM and other containers headroom."""
+    try:
+        heap = _node_heap(container, spec['command'])
+    except (ExecutionError, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+        yield {'status': 'unavailable', 'reason': 'Node 메모리 설정 확인 실패: ' + str(exc)}
+        return
+    if not heap:
+        yield None
+        return
+    needed = heap * 1024 ** 2
+    needed += max(_GIB, needed // 4)
+    policy = {'heapMiB': heap, 'requiredBytes': needed, 'maxBytes': 12 * _GIB}
+    original = None
+    changed = False
+    try:
+        if needed > policy['maxBytes']:
+            raise ExecutionError('저장소 Node heap이 자동 증설 한도 12GiB를 초과합니다')
+        # All bot processes on this host use the same lock for inspect + update.
+        with (Path(tempfile.gettempdir()) / 'review-bot-memory.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            original, available = _memory_snapshot(container.name)
+            policy.update(availableBytes=available, originalBytes=original['Memory'])
+            if needed > original['Memory']:
+                if needed > available:
+                    raise ExecutionError('저장소 Node heap에 필요한 메모리가 호스트/VM·동시 컨테이너 여유를 초과합니다')
+                container.command(['docker', 'update', '--memory', str(needed),
+                                   '--memory-swap', str(needed), container.name],
+                                  stage='Node 검증 메모리 예약')
+                changed = True
+            policy.update(status='allocated', allocatedBytes=max(needed, original['Memory']))
+    except (ExecutionError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        policy.update(status='unavailable', reason=str(exc))
+    try:
+        yield policy
+    finally:
+        if changed:
+            # No lasting growth across tests, retries, or head/base containers.
+            with (Path(tempfile.gettempdir()) / 'review-bot-memory.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                container.command(['docker', 'update', '--memory', str(original['Memory']),
+                                   '--memory-swap', str(original['MemorySwap']), container.name],
+                                  stage='Node 검증 메모리 반환')
 
 
 class Container:
@@ -1692,8 +1861,9 @@ def _added_files(cwd, base_sha, paths, env=None):
 
 def _baseline(meta, plan, evidence, cwd, cfg, env, status):
     """Compare test identities and exact failures on the merge-base; retain unknown failures."""
+    validation.reclassify(evidence)
     failed = [t for t in evidence['tests'] if t['status'] == 'failed' and not t.get('baselineAttempted')
-              and not t.get('image') and t.get('failureKind') != 'plan']
+              and not t.get('image') and validation.failure_kind(t, setup=plan.get('setup') or '') == 'test']
     comparisons = [t for t in evidence['tests'] if t.get('status') == 'passed' and not t.get('baselineAttempted')
                    and extensions.BROWSER in t.get('covers', []) and t.get('command', '').endswith(' mouse')]
     if (not failed and not comparisons) or not cfg.get('baseline', True):
@@ -1729,7 +1899,9 @@ def _baseline(meta, plan, evidence, cwd, cfg, env, status):
             command, dropped = base_command(test['command'], added)
             result = _test(container, dict(test, command=command) if command else test, cfg)
             record['tests'].append(dict(result, name=test['name'], command=command or test['command']))
-            test['baseline'] = {'exitCode': result['exitCode'], 'log': result['log']}
+            test['baseline'] = {'exitCode': result.get('exitCode'), 'log': result.get('log'),
+                                'status': result['status'],
+                                'comparable': result.get('failureKind', 'test') == 'test'}
             if result.get('failureKind'):
                 test['baseline']['failureKind'] = result['failureKind']
             if dropped:
@@ -1975,6 +2147,8 @@ def uv_tool_hint(test, cwd):
 def _collect_once(meta, files, cwd, cfg, progress=None, env=None, previous=None, fixed_plan=None):
     if not cfg.get('enabled', True):
         return {'status': 'disabled'}
+    if previous:
+        validation.reclassify(previous)
     directory = Path(reviewer.STATE_DIR, 'evidence',
                      re.sub(r'[^a-zA-Z0-9_-]', '_', meta['_repo']),
                      str(meta['_number']), str(meta['headRefOid']), uuid.uuid4().hex[:8])
@@ -2049,7 +2223,7 @@ def _collect_once(meta, files, cwd, cfg, progress=None, env=None, previous=None,
                 evidence.update(_provision(container, meta['headRefOid'], cwd, cfg, plan,
                                            browser=plan['visualApplicable'] and not visual_ci and not visual_reused))
         unstarted = {t.get('id') for t in (previous.get('baseline') or {}).get('tests') or []
-                     if t.get('failureKind') == 'plan'}
+                     if t.get('failureKind') in ('plan', 'infrastructure', 'environment')}
         base_outcomes = {validation.check_id(t): t for t in (previous.get('baseline') or {}).get('tests') or []
                          if t.get('failureKind', 'test') == 'test'}
         for test in plan['tests']:
@@ -2065,7 +2239,8 @@ def _collect_once(meta, files, cwd, cfg, progress=None, env=None, previous=None,
                                            setup=old_plan.get('setup', '')) if old else None
             if old and same_environment and old.get('status') == 'failed' and kind == 'test':
                 kept = dict(old, **test, reused=True)
-                if old.get('id') in unstarted or (old.get('baseline') or {}).get('failureKind') == 'plan':
+                if old.get('id') in unstarted or (old.get('baseline') or {}).get('failureKind') in (
+                        'plan', 'infrastructure', 'environment'):
                     kept.pop('baselineAttempted', None)  # Base never ran it; that is not a comparison.
                 elif kept.get('baselineAttempted') and validation.check_id(old) in base_outcomes:
                     # 같은 두 출력이라도 "base 와 같은 실패" 를 가르는 규칙은 봇이 고쳐지면

@@ -733,6 +733,20 @@ def _metered_call(cmd, prompt, cwd, timeout, env_extra, tag, resumed_from=None):
         usage.add(None, tag=tag)
         raise
     envelope = _envelope(out)
+    # Some CLI versions mix authoritative API-error events with the final result.
+    # Never inspect arbitrary review prose or stderr for quota keywords.
+    if not usage.rate_limit(envelope):
+        for line in reversed((out or "").splitlines()):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            limited = usage.rate_limit(event)
+            if limited:
+                envelope = dict(envelope or {}, error={
+                    "type": "rate_limit", "kind": limited.kind, "message": limited.reason,
+                    "retry_at": limited.retry_at, "account": limited.account})
+                break
     usage.add(envelope, resumed_from=resumed_from, tag=tag)
     return envelope, out, err, rc
 
@@ -933,7 +947,7 @@ def judge(meta, payload, findings, allowed_events, model="sonnet", timeout=180, 
                    if v.get("severity_was") else "")
             vline = "\n  검증: %s · conf %s%s — %s" % (
                 v["verdict"], v.get("confidence", "?"), was,
-                (v.get("reason") or "").replace("\n", " ")[:250])
+                (v.get("reason") or "").replace("\n", " ")[:2000])
         elif v.get("error"):
             vline = "\n  검증: 실패 — 반증을 돌리지 못한 채 올라온 지적입니다"
         if policy.presentation_only(fd):
@@ -945,8 +959,9 @@ def judge(meta, payload, findings, allowed_events, model="sonnet", timeout=180, 
         rows.append("- id=%d [%s · %s] `%s` inline_ok=%s · 위치: %s\n  %s\n  %s%s" % (
             i, fd.get("severity"), fd.get("agent"), loc,
             "false" if fd.get("_why") else "true", scope,
-            fd.get("title"), (fd.get("body") or "").replace("\n", " ")[:400], vline))
+            fd.get("title"), (fd.get("body") or "").replace("\n", " ")[:6000], vline))
     ci = str(meta.get("_ci") or "none")
+    execution = evidence_block(meta, for_judge=True)
     prompt = tpl.format(
         repo=meta["_repo"], number=meta["_number"], title=meta.get("title") or "",
         pr_body=(meta.get("body") or "")[:6000] or "(PR 본문 없음)",
@@ -956,7 +971,7 @@ def judge(meta, payload, findings, allowed_events, model="sonnet", timeout=180, 
         summaries=payload.get("summary") or "(요약 없음)", errors=errors,
         findings="\n".join(rows) or "(지적 없음)",
         ci=CI_LABEL.get(ci, ci),
-        execution_evidence=evidence_block(meta, for_judge=True),
+        execution_evidence=execution,
         allowed_events=", ".join(allowed_events))
     prompt += previous_review_block(meta)
     if intent:
@@ -988,11 +1003,47 @@ def judge(meta, payload, findings, allowed_events, model="sonnet", timeout=180, 
             "reason": (out.get("reason") or "").strip(),
             "report": _review_report(out.get("report"), (meta.get("_runtime") or {}).get("tests") or []),
             "placements": places,
+            "findingBodies": _final_finding_bodies(out.get("findings") or [], findings, execution),
             "dispositions": dispositions,
             "dropReasons": drop_reasons,
             "artifactEvidence": out.get("artifactEvidence") if isinstance(out.get("artifactEvidence"), dict) else {},
             "coverageExceptions": out.get('coverageExceptions') if isinstance(out.get('coverageExceptions'), dict) else {},
             "cost_usd": (out.get("_meta") or {}).get("cost_usd")}
+
+
+def _final_finding_bodies(rows, findings, execution):
+    """Accept final text only with literal citations to the supplied evidence.
+
+    This binds the last wording pass to the existing judge call. It cannot change
+    the finding's coordinate or severity, or silently invent a new execution.
+    """
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict) or "finalBody" not in row:
+            continue
+        index = row.get("id")
+        if type(index) is not int or not 0 <= index < len(findings) or index in result:
+            raise ReviewError("최종 지적 문구의 id가 누락·중복되거나 범위를 벗어났습니다")
+        text, citations = row.get("finalBody"), row.get("citations")
+        if not isinstance(text, str) or not text.strip() or len(text) > 8000:
+            raise ReviewError("최종 지적 문구가 비어 있거나 너무 깁니다")
+        finding = findings[index]
+        sources = {"finding": finding.get("body") or "",
+                   "verification": (finding.get("_verify") or {}).get("reason") or "",
+                   "execution": execution}
+        if not isinstance(citations, list) or not citations:
+            raise ReviewError("최종 지적 문구의 근거 인용이 없습니다")
+        for citation in citations:
+            if not isinstance(citation, dict):
+                raise ReviewError("최종 지적 문구의 근거 인용 형식이 올바르지 않습니다")
+            quote, source = citation.get("quote"), citation.get("source")
+            if not isinstance(source, str) or not isinstance(quote, str) or len(quote.strip()) < 8:
+                raise ReviewError("최종 지적 문구의 인용을 원래 근거에서 찾을 수 없습니다")
+            original = sources.get(source, "")
+            if quote not in original and " ".join(quote.split()) not in " ".join(original.split()):
+                raise ReviewError("최종 지적 문구의 인용을 원래 근거에서 찾을 수 없습니다")
+        result[index] = text.strip()
+    return result
 
 
 def _review_report(value, tests):

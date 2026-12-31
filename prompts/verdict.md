@@ -23,11 +23,15 @@ CI와 로컬 실행은 별도 증거입니다. CI가 없어도 같은 head의 �
 주장하지 마세요. runtime의 visual 요약은 PNG를 실제로 읽은 검증자의 결과입니다.
 리뷰어가 자신은 테스트를 실행하지 않았다고 적어도 봇이 제공한 실행 증거와 함께
 판단하세요. 실패·진행 중 CI, 실패한 로컬 테스트, 미완료 검증은 승인 근거가 아닙니다.
-로컬 테스트의 `baseline` 은 PR 이 갈라진 base 커밋에서도 같은 테스트가 실패한 것입니다 —
-PR 이전부터의 기존 실패입니다. `baselineDiffers` 는 base 에서의 실패 원인이 head 와 달랐다는 뜻입니다
-(봇이 본문에 "base 에서도 실패하는 테스트" 로 따로 적어 지적합니다). 무관한 기존 실패는 승인을 막지 않지만
-핵심 테스트 자체가 baseline이면 그 동작은 아직 실행으로 검증되지 않았습니다. 반대로 `failed` 인데 base 에서는 통과했다면 이 PR 이
-깨뜨린 것입니다. `flaky` 는 head 에서 실패했다가 같은 head 를 다시 돌리자 통과한 케이스입니다.
+로컬 테스트의 `baseline` 은 PR 이 갈라진 base 커밋에서도 같은 케이스가 실패했다는 관측입니다.
+봇 생성 테스트가 양쪽에서 실패했다고 제품의 기존 버그라고 단정하지 마세요.
+`failureKind=plan|infrastructure|environment` 및 `probeFailure`는 검증 준비·환경 실패입니다.
+생성 fixture가 DB 제약을 위반하거나 테스트 DB가 없는 경우 목표 assertion까지 도달하지 못했습니다.
+`baselineDiffers`는 양쪽 메시지가 다르다는 뜻이며 동일 조건·동일 원인 여부는 별도로 확인해야 합니다.
+무관한 기존 실패는 승인을 막지 않지만
+핵심 테스트 자체가 baseline이면 그 동작은 아직 실행으로 검증되지 않았습니다. 반대로 `failed` 인데 base 에서는 통과하고
+실제 제품 코드의 assertion까지 실행했다면 회귀 근거입니다. 환경·생성 프로브 실패를 회귀로 쓰지 마세요.
+`flaky` 는 head 에서 실패했다가 같은 head 를 다시 돌리자 통과한 케이스입니다.
 실행마다 결과가 달라지는 테스트이므로 회귀라고 쓰거나 작성자에게 원인 확인을 요구하지 마세요
 (봇이 본문에 따로 적습니다). CI 가 없다는 사실만으로 COMMENT 로 내리지 마세요. 재판정에서는 리뷰어 요약의 과거 실행 상태보다
 위에 제공된 최신 실행 근거를 사용하세요. 검토하지 않은 코드를 정상이라고 단정하지 마세요.
@@ -97,7 +101,7 @@ false 인 항목은 inline 으로 지정해도 본문으로 갑니다.
   인증·권한·과금·데이터는 핵심 계약, 의존성·이미지는 관련 설치·빌드·호환성을 확인합니다.
   동일 head의 관련 CI 통과와 로컬 통과는 동등한 실행 근거입니다. CI 없음만으로 보류하지 마세요.
   테스트 명령 전체 실패와 개별 테스트 실패를 구분하세요. cases의 통과 결과도 유효한 근거입니다.
-  baseline은 base 에서도 같은 테스트가 실패한 기존 실패입니다. 그러나 핵심 테스트가 baseline/skip이면
+  baseline은 base 에서도 같은 테스트가 실패했다는 관측입니다. 생성 프로브·환경 오류는 제품의 기존 실패가 아닙니다. 핵심 테스트가 baseline/skip이면
   해당 동작은 여전히 미검증입니다. 무관한 기존 실패 때문에 충분히 검증한 변경을 보류하지 마세요.
   "미확인" 항목은 이번 diff의 핵심 위험과 관련된 경우만 승인을 막습니다.
 - REQUEST_CHANGES: required가 하나 이상이거나, P1/P2 지적이 uncertain으로 남을 때 사용합니다.
@@ -129,6 +133,18 @@ false 인 항목은 inline 으로 지정해도 본문으로 갑니다.
 - 반증을 통과(`검증: TRUE_POSITIVE`)했지만 현재 동작을 깨뜨리지 않는 개선(가독성·단순화·이름 등,
   nit/P3)은 취향이라는 이유로 버리지 말고 disposition=optional 로 남기세요. 승인을 막지 않고
   "선택" 으로 게시됩니다. 위 세 사유가 아닌 drop 은 봇이 optional 본문 지적으로 되살립니다.
+
+# 최종 문구 대조
+지적은 후속 실행 검증 전에 작성됐을 수 있습니다. 남기는 지적마다 finalBody에 최신 근거와
+일치하는 최종 본문을 적으세요(고칠 필요 없으면 본문 유지). 조건·영향·수정 방향을 보존하되
+틀린 상태 코드, 오래된 재현 여부, 과장한 기준선 비교는 바로잡으세요.
+모의 API 화면 재현, 실제 서버 통합 실행, 코드 추적은 구분합니다. base 실행이 다른 선택
+또는 앞 단계에서 멈췄다면 동일 조건 비교 성공으로 쓰지 마세요. 판정자가 새로 실행·코드 확인한
+것처럼 쓰거나 자료에 없는 숫자를 만들지 마세요.
+citations에 최종 문구의 근거 원문을 8자 이상 인용하세요. source는 finding(원래 본문),
+verification(반증 근거), execution(위 최신 실행 자료) 중 하나입니다. 빈 인용·없는 인용은
+거부됩니다. 남길 지적의 finalBody가 없으면 봇은 게시를 보류합니다.
+반증을 통과한 P3를 취향으로 버려 봇이 되살릴 경우에도 finalBody를 제공해야 합니다.
 
 # 출력
 오직 아래 JSON 만 출력하세요. `reason` 은 리뷰 본문에 그대로 실리므로, PR 작성자가
@@ -170,7 +186,7 @@ resolution은 판정을 바꾸는 데 필요한 수정·답변·재검증 결과
   "artifactEvidence": {{}},
   "coverageExceptions": {{}},
   "findings": [
-    {{"id": 0, "placement": "inline|body|drop", "disposition": "required|optional|uncertain", "why": "재현 조건·영향 또는 선택적 개선인 이유", "dropReason": "drop 일 때만: duplicate|out-of-scope|speculation"}}
+    {{"id": 0, "placement": "inline|body|drop", "disposition": "required|optional|uncertain", "why": "재현 조건·영향 또는 선택적 개선인 이유", "dropReason": "drop 일 때만: duplicate|out-of-scope|speculation", "finalBody": "최신 실행 근거와 대조한 최종 지적 본문", "citations": [{{"source": "verification", "quote": "자료에서 그대로 인용한 근거"}}]}}
   ]
 }}
 ```

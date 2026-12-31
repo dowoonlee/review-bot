@@ -105,8 +105,10 @@ def configure(cfg):
     return dict(cfg, review=review, post=post)
 
 
-def quota_reason(path, now=None):
+def quota_reason(path, now=None, after=None):
     """Optional local AIUsage gate. Invalid telemetry cannot authorize a new PR."""
+    if isinstance(now, (int, float)):
+        now = datetime.fromtimestamp(now, timezone.utc)
     now = now or datetime.now(timezone.utc)
     try:
         with Path(path).expanduser().open('rb') as stream:
@@ -114,6 +116,8 @@ def quota_reason(path, now=None):
             row = json.loads(stream.read().splitlines()[-1])
         stamp = datetime.fromisoformat(row['takenAt'].replace('Z', '+00:00'))
         if not 0 <= (now - stamp).total_seconds() <= 1800:
+            return 'AIUsage 사용량 갱신 대기'
+        if after is not None and stamp.timestamp() <= after:
             return 'AIUsage 사용량 갱신 대기'
         for key, label in [('sevenDayPct', '주간'), ('fiveHourPct', '5시간')]:
             # Ultra reports a weekly limit without a five-hour window.

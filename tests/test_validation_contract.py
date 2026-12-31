@@ -1,4 +1,6 @@
 import unittest
+import tempfile
+from pathlib import Path
 
 from lib import validation
 
@@ -99,6 +101,191 @@ class ValidationContractTests(unittest.TestCase):
         plan, _ = validation.preserve({'tests': [repair]}, previous)
         self.assertEqual(plan['tests'][0]['command'], repair['command'])
         self.assertEqual(set(plan['tests'][0]['requiredCases']), {'existing::lint', target})
+
+    def generated_failure(self, message, source=None, *, product_frame=False):
+        source = source or ('async def seed(connection):\n'
+                            '    await connection.execute(text("INSERT INTO members VALUES (:id, true)"))\n')
+        command = "cat > tests/test_zz_review_active_count_pg.py <<'PY'\n" + source + 'PY\npytest tests'
+        trace = 'tests/test_zz_review_active_count_pg.py:2: in seed\n'
+        if product_frame:
+            trace += 'app/users.py:41: in create_user\n'
+        trace += '/opt/review-python/lib/site-packages/sqlalchemy/engine.py:90: in execute\n'
+        case = dict(id='tests.test_zz_review_active_count_pg::test_count', status='failed',
+                    message=message, traceback=trace, failurePhase='setup')
+        return dict(id='probe', name='probe', status='failed', command=command, cases=[case])
+
+    def test_generated_check_violation_requires_actual_source_and_innermost_frame(self):
+        result = self.generated_failure('IntegrityError: row 123 violates check constraint "enabled_cancelled"')
+        self.assertEqual(validation.failure_kind(result), 'plan')
+        for changed in (
+                self.generated_failure(result['cases'][0]['message'], product_frame=True),
+                self.generated_failure(result['cases'][0]['message'],
+                                       source='async def seed(connection):\n    await create_product_user()\n'),
+                dict(result, command='pytest tests/test_zz_review_active_count_pg.py'),
+                dict(result, cases=[dict(result['cases'][0], traceback='')])):
+            self.assertEqual(validation.failure_kind(changed), 'test')
+        mixed = dict(result, cases=result['cases'] + [dict(id='real::test', status='failed',
+                                                          message='AssertionError: expected 2 users')])
+        self.assertEqual(validation.failure_kind(mixed), 'test')
+
+    def orm_failure(self, middle='', *, expected=False, product_frame=False):
+        flush = ('    with pytest.raises(IntegrityError):\n        await session.flush()\n'
+                 if expected else '    await session.flush()\n')
+        source = ('async def test_active_counts_on_migrated_schema(session):\n'
+                  '    session.add_all([recurring(a), recurring(a, cancelled_at=now)])\n'
+                  + middle + flush +
+                  '    assert await repository.count_active_by_kind(session) == expected_count\n')
+        result = self.generated_failure('IntegrityError: row violates check constraint "enabled_cancelled"', source)
+        line = next(i for i, text in enumerate(source.splitlines(), 1) if 'await session.flush()' in text)
+        result['cases'][0].update(failurePhase='call', traceback=(
+            f'tests/test_zz_review_active_count_pg.py:{line}: in test_active_counts_on_migrated_schema\n'
+            + ('app/repository.py:41: in update\n' if product_frame else '')
+            + '/opt/review-python/lib/site-packages/sqlalchemy/orm/session.py:90: in flush\n'))
+        return result
+
+    def test_generated_orm_fixture_flush_before_first_product_assertion_is_plan_error(self):
+        result = self.orm_failure()
+        self.assertEqual(validation.failure_kind(result), 'plan')
+        validation.reclassify({'tests': [result]})
+        proof = result['cases'][0]['probeFailure']
+        self.assertIn('session.add_all', proof['source'])
+        self.assertIn('cancelled_at=now', proof['source'])
+        self.assertIn('session.flush()', proof['source'])
+        self.assertEqual(proof['failureKind'], 'plan')
+
+    def test_expected_constraint_assertions_and_product_mutations_are_not_orm_fixture_errors(self):
+        for result in (self.orm_failure(expected=True),
+                       self.orm_failure(middle='    assert await repository.count_active_by_kind(session) == 0\n'),
+                       self.orm_failure(middle='    await repository.change_schedule(session)\n'),
+                       self.orm_failure(product_frame=True)):
+            with self.subTest(command=result['command']):
+                self.assertEqual(validation.failure_kind(result), 'test')
+        result = self.orm_failure()
+        result['cases'][0]['message'] = 'AssertionError: cancelled schedule counted as active'
+        self.assertEqual(validation.failure_kind(result), 'test')
+
+    def test_orm_cleanup_finally_and_middle_junit_frame_preserve_fixture_provenance(self):
+        from lib import runtime
+        source = (
+            'async def test_active_counts_on_migrated_schema(dsn):\n'
+            '    async with engine.connect() as conn:\n'
+            '        outer = await conn.begin()\n'
+            '        try:\n'
+            '            session = AsyncSession(bind=conn)\n'
+            '            session.add_all([recurring(a), recurring(a, cancelled_at=now)])\n'
+            '            await session.flush()\n'
+            '            assert await repository.count_active_by_kind(session) == expected_count\n'
+            '        finally:\n'
+            '            await outer.rollback()\n')
+        command = "cd service && cat > tests/test_zz_review_active_count_pg.py <<'EOF'\n" + source + 'EOF\npytest tests'
+        message = 'IntegrityError: row violates check constraint enabled_cancelled'
+        library = '.venv/lib/python3.12/site-packages/sqlalchemy/orm/session.py:100: in flush\n'
+        trace = library * 180 + 'tests/test_zz_review_active_count_pg.py:7: in test_active_counts_on_migrated_schema\n' + library * 180
+        xml = ('<testsuite tests="1" failures="1"><testcase classname="tests.test_zz_review_active_count_pg" '
+               'name="test_active_counts_on_migrated_schema"><failure message="' + message + '">' +
+               trace + '</failure></testcase></testsuite>').encode()
+        parsed = runtime.parse_junit(xml)
+        self.assertIn('test_zz_review_active_count_pg.py:7:', parsed[0]['traceback'])
+        result = dict(id='probe', command=command, status='baseline', failureKind='test',
+                      cases=[dict(parsed[0], status='baseline', traceback=trace[-12000:])])
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = Path(directory, 'report.xml')
+            artifact.write_bytes(xml)
+            result['reportArtifact'] = str(artifact)
+            validation.reclassify({'tests': [result]})
+        self.assertEqual((result['status'], result['failureKind']), ('failed', 'plan'))
+        self.assertEqual(result['cases'][0]['probeFailure']['line'], 7)
+        self.assertLess(len(parsed[0]['traceback']), 12500)
+
+    def test_imported_postgres_fixture_missing_database_is_environment_not_product_failure(self):
+        message = 'asyncpg.exceptions.InvalidCatalogNameError: database "c2_review_tests" does not exist'
+        command = ("cat > tests/test_zz_review_archived_orgs_pg.py <<'EOF'\n"
+                   'from test_org_transfer_archive_pg import factory\n'
+                   'async def test_archived_list(factory):\n'
+                   '    assert await list_archived(factory) == []\nEOF\n'
+                   'AUTH_PG_TEST_URL=postgresql+asyncpg://reviewer:local@127.0.0.1/c2_review_tests '
+                   'pytest tests/test_zz_review_archived_orgs_pg.py --auth-pg-url-env=AUTH_PG_TEST_URL')
+        case = dict(id='tests.test_zz_review_archived_orgs_pg::test_archived_list', status='failed',
+                    failurePhase='setup', message='failed on setup with "' + message + '"',
+                    traceback='tests/test_org_transfer_archive_pg.py:49: in factory\n'
+                              '    async with engine.begin() as connection:\n'
+                              '/usr/lib/python3.12/contextlib.py:210: in __aenter__\n')
+        result = dict(status='failed', failureKind='test', command=command, cases=[case])
+        validation.reclassify({'tests': [result]})
+        self.assertEqual(result['failureKind'], 'infrastructure')
+        self.assertNotIn('probeFailure', case)
+        for changed in (dict(case, failurePhase='call', message=message),
+                        dict(case, message='AssertionError: ' + message)):
+            self.assertEqual(validation.failure_kind(dict(result, failureKind='test', cases=[changed])), 'test')
+
+    def test_generated_missing_database_is_infrastructure_only_for_direct_setup(self):
+        result = self.generated_failure('asyncpg.InvalidCatalogNameError: database "c2_review_tests" does not exist',
+                                        source='async def seed(engine):\n    await engine.connect()\n')
+        self.assertEqual(validation.failure_kind(result), 'infrastructure')
+        self.assertEqual(validation.failure_kind(self.generated_failure(
+            result['cases'][0]['message'], source='async def seed(engine):\n    await login_product()\n')), 'test')
+        self.assertEqual(validation.failure_kind(self.generated_failure(
+            result['cases'][0]['message'], source='async def seed(engine):\n    await engine.connect()\n',
+            product_frame=True)), 'test')
+
+    def test_saved_generated_constraint_baseline_is_restored_even_when_only_uuid_differs(self):
+        result = self.generated_failure('IntegrityError: 893dbfe8-124b-466a-bbe4-888222999111 violates check constraint "ck"')
+        result.update(status='baseline', failureKind='test')
+        result['cases'][0].update(status='baseline', baselineDiffers=True,
+                                 baselineMessage='IntegrityError: b8d7206b-b794-48bc-ace8-111222333444 violates check constraint "ck"')
+        evidence = {'tests': [result]}
+        validation.reclassify(evidence)
+        self.assertEqual((result['status'], result['failureKind']), ('failed', 'plan'))
+        self.assertEqual(result['cases'][0]['status'], 'failed')
+        self.assertNotIn('baselineDiffers', result['cases'][0])
+        self.assertEqual(result['cases'][0]['probeFailure']['line'], 2)
+        self.assertEqual(result['generatedProbes'][0]['path'], 'tests/test_zz_review_active_count_pg.py')
+
+    def test_saved_probe_can_use_its_own_stdout_but_not_another_case_traceback(self):
+        result = self.generated_failure('IntegrityError: row violates check constraint "ck"')
+        result['output'] = result['cases'][0].pop('traceback')
+        self.assertEqual(validation.failure_kind(result), 'plan')
+        validation.reclassify({'tests': [result]})
+        self.assertEqual(result['cases'][0]['probeFailure']['failureKind'], 'plan')
+        other = self.generated_failure('IntegrityError: row violates check constraint "ck"')
+        other['cases'][0].pop('traceback')
+        other['cases'].append(dict(id='real::test_other', status='failed', message='IntegrityError: bad row'))
+        other['output'] = result['output']
+        self.assertEqual(validation.failure_kind(other), 'test')
+
+    def test_saved_probe_recovers_frames_from_the_retained_junit_artifact(self):
+        result = self.generated_failure('IntegrityError: row violates check constraint "ck"')
+        result['cases'][0].pop('traceback')
+        result.update(status='baseline', failureKind='test')
+        result['cases'][0]['status'] = 'baseline'
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = Path(directory, 'report.xml')
+            artifact.write_text('''<testsuite tests="1" errors="1"><testcase
+                classname="tests.test_zz_review_active_count_pg" name="test_count"><error
+                message='IntegrityError: row violates check constraint "ck"'>tests/test_zz_review_active_count_pg.py:2: in seed
+/opt/review-python/lib/site-packages/sqlalchemy/engine.py:90: in execute</error></testcase></testsuite>''')
+            result['reportArtifact'] = str(artifact)
+            validation.reclassify({'tests': [result]})
+        self.assertEqual((result['status'], result['failureKind']), ('failed', 'plan'))
+
+    def test_product_head_cannot_keep_a_baseline_from_failed_environment_on_base(self):
+        head = dict(id='probe', name='probe', command='pytest test_a.py', status='baseline', failureKind='test',
+                    cases=[dict(id='real::test', status='baseline', message='AssertionError: wrong result')])
+        base = dict(id='probe', command=head['command'], status='failed', failureKind='test', exitCode=137,
+                    output='Killed')
+        validation.reclassify({'tests': [head], 'baseline': {'tests': [base]}})
+        self.assertEqual(base['failureKind'], 'infrastructure')
+        self.assertEqual(head['status'], 'failed')
+        self.assertEqual(head['cases'][0]['status'], 'failed')
+
+    def test_signal_exit_codes_override_saved_test_kind_without_hiding_case_failures(self):
+        for code in (137, 134, -9, -6):
+            with self.subTest(code=code):
+                result = dict(status='failed', exitCode=code, output='Killed\n', failureKind='test',
+                              reportError='JUnit was not written')
+                self.assertEqual(validation.failure_kind(result), 'infrastructure')
+                self.assertEqual(validation.failure_kind(dict(result, reportError=None,
+                    cases=[dict(id='real::test', status='failed', message='AssertionError: wrong result')])), 'test')
 
     def test_timeout_words_in_an_assertion_are_not_infrastructure_failure(self):
         self.assertEqual(validation.failure_kind({'status': 'failed', 'output': 'ConnectionError / TimeoutError',

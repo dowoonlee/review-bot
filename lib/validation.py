@@ -2,6 +2,8 @@
 import copy
 import hashlib
 import re
+import ast
+from pathlib import Path
 
 
 class ContractError(ValueError):
@@ -137,7 +139,7 @@ def browser_navigation_failed(result):
 # Recognize literal probe writes, not a filename mentioned in a runner's arguments.
 # Shell expansion beyond a simple path variable is deliberately not inferred.
 _PROBE_WRITE = re.compile(
-    r"""^[ \t]*cat[ \t]*>[ \t]*["']?([\w./$-]+)["']?[ \t]*<<[ \t]*["']?(\w+)["']?[ \t]*\n"""
+    r"""(?:^|&&)[ \t]*cat[ \t]*>[ \t]*["']?([\w./$-]+)["']?[ \t]*<<[ \t]*["']?(\w+)["']?[ \t]*\n"""
     r'(?s:(.*?))^\2$', re.M)
 
 
@@ -160,7 +162,261 @@ def _node_collection_error(case):
             and re.fullmatch(r'(?:ReferenceError: )?window is not defined', case.get('message') or ''))
 
 
+def generated_probes(command, setup=''):
+    return [{'path': path, 'sourceSha256': hashlib.sha256(source.encode()).hexdigest()}
+            for script in (command, setup) for path, source in _probe_sources(script)]
+
+
+def _case_trace(case, result):
+    if case.get('traceback'):
+        return case['traceback']
+    output = result.get('output') or ''
+    name = case.get('id', '').split('::')[-1]
+    header = re.search(r'^_{3,}\s+(?:ERROR at setup of )?' + re.escape(name) + r'\s+_{3,}\s*$', output, re.M)
+    if header:
+        tail = output[header.end():]
+        end = re.search(r'^_{3,}\s|^=+\s+(?:short test summary|ERRORS|FAILURES)', tail, re.M)
+        return tail[:end.start()] if end else tail
+    failures = [c for c in result.get('cases') or [] if c.get('status') in ('failed', 'baseline')]
+    return output if len(failures) == 1 else ''
+
+
+def _seed_statement(source, tree, statement):
+    """Include SQL held in local/global variables, not unrelated product functions."""
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    def scope(node):
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                return node
+        return tree
+    owner = scope(statement)
+    definitions = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.end_lineno < statement.lineno:
+            if scope(node) not in (owner, tree):
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    old = definitions.get(target.id)
+                    if old is None or node.lineno > old.lineno:
+                        definitions[target.id] = node
+    parts, pending, seen = [ast.get_source_segment(source, statement) or ''], [statement], set()
+    while pending:
+        for node in ast.walk(pending.pop()):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in seen:
+                seen.add(node.id)
+                definition = definitions.get(node.id)
+                if definition:
+                    parts.append(ast.get_source_segment(source, definition) or '')
+                    pending.append(definition)
+    return '\n'.join(parts)
+
+
+def _expects_exception(tree, statement):
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    node = statement
+    while node in parents:
+        if isinstance(node, ast.Try) and node.handlers:
+            return True
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if any(isinstance(call, ast.Call) and
+                       ((isinstance(call.func, ast.Attribute) and call.func.attr == 'raises')
+                        or (isinstance(call.func, ast.Name) and call.func.id == 'raises'))
+                       for call in ast.walk(item.context_expr)):
+                    return True
+        node = parents[node]
+    return False
+
+
+def _orm_fixture(source, tree, statement):
+    """A generated add/add_all -> flush before assertions is fixture preparation."""
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    def owner(node):
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return node
+        return None
+    function = owner(statement)
+    if function is None:
+        return None
+    earlier = [node for node in ast.walk(function) if owner(node) is function
+               and getattr(node, 'lineno', statement.lineno) < statement.lineno]
+    if any(isinstance(node, ast.Assert) for node in earlier):
+        return None
+    value = statement.value if isinstance(statement, ast.Expr) else None
+    call = value.value if isinstance(value, ast.Await) else value
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+            and call.func.attr in ('flush', 'commit')):
+        return None
+    receiver = ast.dump(call.func.value)
+    added = [node for node in earlier if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+             and node.func.attr in ('add', 'add_all') and ast.dump(node.func.value) == receiver]
+    if not added:
+        return None
+    seed = max(added, key=lambda node: node.lineno)
+    if any(isinstance(node, ast.Call) and node.lineno > seed.end_lineno for node in earlier):
+        return None  # A product mutation between seeding and flush is not fixture proof.
+    return (ast.get_source_segment(source, seed) or '') + '\n' + (ast.get_source_segment(source, statement) or '')
+
+
+def _application_frames(trace):
+    frames = re.findall(r'(?:File ["\']([^"\']+)["\'], line (\d+)|(?:^|\n)\s*([\w./-]+\.py):(\d+)(?::|\b))', trace)
+    return [(a or c, int(b or d)) for a, b, c, d in frames
+            if not re.search(r'(?:site-packages/|^/(?:usr|opt)/|(?:^|/)(?:importlib|asyncio)/)', a or c)]
+
+
+def _setup_database_failure(case, result, setup):
+    message = case.get('message') or ''
+    if not ((case.get('failurePhase') == 'setup' or message.startswith('failed on setup with '))
+            and re.search(r'InvalidCatalogNameError|database "[^"]+" does not exist', message)
+            and not re.search(r'\bAssertionError\b', message)):
+        return False
+    trace = _case_trace(case, result)
+    frames = _application_frames(trace)
+    if not frames:
+        return False
+    path, _ = frames[-1]
+    if re.search(r'(?:^|/)test_zz_review_[\w-]+\.py$', path):
+        return bool(_generated_probe_failure(dict(case, traceback=trace), result.get('command') or '', setup))
+    # Imported repository fixtures are environment preparation, not product calls.
+    return bool(re.search(r'(?:^|/)(?:conftest|test_[\w-]+)\.py$', path)
+                and re.search(r'\b(?:create_async_engine|create_engine|connect|begin)\s*\(', trace))
+
+
+def _generated_probe_failure(case, command, setup):
+    """Only direct setup operations in a literal generated file are harness evidence."""
+    message = case.get('message') or ''
+    constraint = re.search(r'CheckViolation|violates check constraint|CHECK constraint failed', message, re.I)
+    missing_database = re.search(r'(?:database "[^"]+" does not exist|InvalidCatalogNameError)', message)
+    if not constraint and not missing_database:
+        return None
+    trace = case.get('traceback') or ''
+    # Pytest's short and long traceback formats both retain file:line frames.
+    local = _application_frames(trace)
+    if not local:
+        return None
+    frame, line = local[-1]
+    for script in (command, setup):
+        for path, source in _probe_sources(script):
+            if not re.search(r'(?:^|/)test_zz_review_[\w-]+\.py$', path):
+                continue
+            if not (('/' + frame).endswith('/' + path) or ('/' + path).endswith('/' + frame)):
+                continue
+            try:
+                tree = ast.parse(source)
+            except SyntaxError:
+                continue
+            statements = [node for node in ast.walk(tree) if isinstance(node, ast.stmt)
+                          and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                          and node.lineno <= line <= getattr(node, 'end_lineno', node.lineno)]
+            if not statements:
+                continue
+            statement = min(statements, key=lambda node: node.end_lineno - node.lineno)
+            if _expects_exception(tree, statement):
+                continue
+            operation = ast.get_source_segment(source, statement) or ''
+            text = _seed_statement(source, tree, statement)
+            # A call into the product is deliberately not evidence, even with the same
+            # exception. Require the generated statement itself to seed SQL/connect.
+            if constraint:
+                direct = re.search(r'\b(?:execute|executemany)\s*\(', operation) and re.search(
+                    r'\b(?:INSERT\s+INTO|insert\s*\()', text, re.I)
+                fixture = _orm_fixture(source, tree, statement)
+                if fixture:
+                    direct, text = True, fixture
+                kind, reason = 'plan', 'generated fixture inserts a row violating a CHECK constraint before product assertions'
+            else:
+                direct = re.search(r'\b(?:create_async_engine|create_engine|connect|begin|asyncpg\.connect)\s*\(', operation)
+                kind, reason = 'infrastructure', 'generated setup connects to a database that was not provisioned'
+            if direct:
+                return {'failureKind': kind, 'path': path, 'line': line,
+                        'source': text[:1500], 'reason': reason}
+    return None
+
+
+def reclassify(evidence):
+    """Refresh saved evidence from retained execution/source facts, not cached labels."""
+    setup = (evidence.get('plan') or {}).get('setup') or ''
+    baseline = evidence.get('baseline') or {}
+    records = list(evidence.get('tests') or []) + list(baseline.get('tests') or [])
+    for test in records:
+        command = test.get('command') or ''
+        probes = generated_probes(command, setup)
+        if probes:
+            test['generatedProbes'] = probes
+        if probes and test.get('reportArtifact') and any(
+                c.get('status') in ('failed', 'baseline') and (
+                    not c.get('traceback') or (len(c['traceback']) >= 12000
+                        and '[traceback truncated; application frames]' not in c['traceback']))
+                for c in test.get('cases') or []):
+            # Older checkpoints kept only the JUnit message. Recover actual retained
+            # frames, never infer generated provenance from the filename alone.
+            artifact = Path(test['reportArtifact'])
+            try:
+                if not artifact.is_symlink() and artifact.is_file() and artifact.stat().st_size <= 8_000_000:
+                    from lib.runtime import parse_junit
+                    retained = {c['id']: c for c in parse_junit(artifact.read_bytes())}
+                    for case in test.get('cases') or []:
+                        old = retained.get(case['id']) or {}
+                        if case.get('message') == old.get('message'):
+                            for field in ('traceback', 'failurePhase'):
+                                if field in old:
+                                    case[field] = old[field]
+            except (OSError, ValueError, SyntaxError):
+                pass  # No source frames means no fixture attribution, not a guess.
+        for case in test.get('cases') or []:
+            trace = _case_trace(case, test)
+            proof = _generated_probe_failure(dict(case, traceback=trace), command, setup)
+            if proof:
+                if trace and not case.get('traceback'):
+                    case['traceback'] = trace[-12000:]
+                case['probeFailure'] = proof
+                case['failureKind'] = proof['failureKind']
+                if case.get('status') == 'baseline':
+                    case['status'] = 'failed'
+                    case.pop('baselineDiffers', None)
+                    case.pop('baselineMessage', None)
+        original = test.get('status')
+        kind = failure_kind(dict(test, status='failed') if original == 'baseline' else test, setup=setup)
+        if kind:
+            test['failureKind'] = kind
+            if original == 'baseline' and kind != 'test' and (
+                    test.get('output') or test.get('cases') or test.get('reportError')
+                    or test.get('exitCode') in (137, 134, -9, -6)):
+                test['status'] = 'failed'
+                test.pop('baselineDiffers', None)
+                test.pop('baselineMessage', None)
+                if test.get('baseline') is not None:
+                    test['baseline']['comparable'] = False
+        if any(c.get('status') == 'failed' for c in test.get('cases') or []):
+            test['status'] = 'failed'
+    by_id = {check_id(test): test for test in baseline.get('tests') or []}
+    for test in evidence.get('tests') or []:
+        base = by_id.get(check_id(test))
+        base_kind = (base or {}).get('failureKind') or (test.get('baseline') or {}).get('failureKind')
+        if base_kind in ('plan', 'infrastructure', 'environment'):
+            if test.get('status') == 'baseline':
+                test['status'] = 'failed'
+            test.pop('baselineDiffers', None)
+            test.pop('baselineMessage', None)
+            for case in test.get('cases') or []:
+                if case.get('status') == 'baseline':
+                    case['status'] = 'failed'
+                    case.pop('baselineDiffers', None)
+                    case.pop('baselineMessage', None)
+            if test.get('baseline') is not None:
+                test['baseline']['failureKind'] = base_kind
+                test['baseline']['comparable'] = False
+    return evidence
+
+
 def _probe_error(case, command, setup):
+    if _generated_probe_failure(case, command, setup):
+        return True
     identity, message = case.get('id', ''), case.get('message') or ''
     if (re.search(r'(?:^|[./])test_zz_review_\w+(?:\.py)?::', identity)
             and re.match(r'^(?:ValueError|RuntimeError): [A-Z][A-Z0-9_]+ must be set\b', message)):
@@ -188,11 +444,23 @@ def _probe_error(case, command, setup):
 def failure_kind(result, browser=False, *, setup=''):
     if result.get('status') in ('passed', 'baseline'):
         return None
-    if result.get('failureKind'):
+    output = result.get('output') or ''
+    failed = [c for c in result.get('cases') or [] if c.get('status') == 'failed']
+    if not failed and result.get('exitCode') in (137, 134, -9, -6):
+        return 'infrastructure'
+    if failed and all(_setup_database_failure(c, result, setup) for c in failed):
+        return 'infrastructure'
+    if failed:
+        proofs = [_generated_probe_failure(dict(c, traceback=_case_trace(c, result)),
+                                           result.get('command') or '', setup) for c in failed]
+        if all(proofs):
+            return 'infrastructure' if any(p['failureKind'] == 'infrastructure' for p in proofs) else 'plan'
+        if any(re.search(r'\bAssertionError\b|^assert\b', c.get('message') or '') for c in failed):
+            return 'test'
+    if result.get('failureKind') and result['failureKind'] != 'test':
         return result['failureKind']
     if result.get('reportError'):
         return 'plan'
-    output = result.get('output') or ''
     if 'harness:' in output and 'extension-browser' in result.get('covers', []):
         return 'infrastructure'
     if browser:
@@ -212,7 +480,8 @@ def failure_kind(result, browser=False, *, setup=''):
         return 'infrastructure'
     # A product failure in the same report must still block command replacement.
     if failed:
-        if all(missing_tool(c) or _probe_error(c, result.get('command') or '', setup) for c in failed):
+        if all(missing_tool(c) or _probe_error(dict(c, traceback=_case_trace(c, result)),
+                                             result.get('command') or '', setup) for c in failed):
             return 'plan'
         return 'test'
     if re.search(r'No test files found|No tests found|no tests ran|command not found|Failed to spawn', output, re.I):
@@ -248,7 +517,7 @@ def _unbind_rejected(test, rejected):
 
 
 def obligations(previous):
-    previous = previous or {}
+    previous = reclassify(previous) if previous else {}
     saved = {}
     for test in previous.get('requirements') or []:
         spec = copy.deepcopy(_test_spec(test))
@@ -276,8 +545,7 @@ def obligations(previous):
                 listed = None
             if not listed or not spec.get('scopeReason'):
                 observed = {c['id'] for c in test['cases'] if executed(c) and not (
-                    c['status'] == 'failed' and _node_collection_error(c)
-                    and _probe_error(c, test.get('command') or '', setup))}
+                    c['status'] == 'failed' and _probe_error(c, test.get('command') or '', setup))}
                 if observed:
                     spec['requiredCases'] = sorted(observed.union(listed or ()))
     # Keep the required command and observed cases. A rejected claim must be

@@ -114,8 +114,8 @@ class DecisionTests(unittest.TestCase):
             'event': 'COMMENT', 'reason': '승인을 막을 공백이 없습니다.',
             'guard': 'aws::render (skipped) — AWS 계약 검증 필요'})
         self.assertIn('최종 판정 — 💬 Comment', body)
-        self.assertIn('자동 판정의 참고 의견 (최종 판정과 별개)', body)
-        self.assertLess(body.index('aws::render'), body.index('승인을 막을 공백'))
+        self.assertNotIn('자동 판정의 참고 의견', body)
+        self.assertNotIn('승인을 막을 공백이 없습니다.', body)
         self.assertNotIn('> **판정** — 승인을', body)
 
     def test_an_unresolved_p2_requests_changes_whether_confirmed_or_awaiting_intent(self):
@@ -958,6 +958,7 @@ class RejudgeTests(unittest.TestCase):
         self.snapshot['payload']['findings'] = [f]
         checkpoints.save('o/r', 1, self.snapshot)
         self.judge.return_value = {'event': 'REQUEST_CHANGES', 'reason': 'broken', 'placements': {},
+                                  'findingBodies': {0: 'failure'},
                                   'dispositions': {0: {'disposition': 'required', 'dispositionReason': 'confirmed data loss'}}}
         result = self.process()
         self.assertEqual(result['event'], 'REQUEST_CHANGES')
@@ -1079,6 +1080,7 @@ class RejudgeTests(unittest.TestCase):
         self.snapshot['payload']['findings'] = [f]
         checkpoints.save('o/r', 1, self.snapshot)
         self.judge.return_value = {'event': 'APPROVE', 'reason': 'green', 'placements': {},
+                                  'findingBodies': {0: 'failure'},
                                   'dispositions': {0: {'disposition': 'required', 'dispositionReason': 'confirmed data loss'}}}
         result = self.process()
         self.assertEqual(result['event'], 'REQUEST_CHANGES')

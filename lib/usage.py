@@ -12,7 +12,11 @@
 import calendar
 import fcntl
 import json
+import math
 import os
+import re
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import threading
 import time
 from contextlib import contextmanager
@@ -66,6 +70,92 @@ def begin(repo, number, profile="standard"):
                       repo=repo, number=number, by="", author="", profile=profile, stages={})
 
 
+class RateLimited(RuntimeError):
+    """Provider admission refusal, not a review token budget or model failure."""
+
+    def __init__(self, reason, retry_at=None, account=None, kind="rate_limit", observed_at=None):
+        self.reason = reason
+        self.retry_at = retry_at
+        self.account = account
+        self.kind = kind
+        self.observed_at = time.time() if observed_at is None else observed_at
+        super().__init__(reason)
+
+    def record(self):
+        return dict(reason=self.reason, retry_at=self.retry_at, account=self.account,
+                    kind=self.kind, observed_at=self.observed_at)
+
+
+def _reset_time(value, observed_at):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError):
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                return None
+            stamp = parsed.timestamp()
+        except (ValueError, OverflowError):
+            return None
+    return stamp if math.isfinite(stamp) and stamp > observed_at else None
+
+
+def rate_limit(envelope):
+    """Only CLI error metadata is authoritative; successful review prose is not."""
+    if not isinstance(envelope, dict):
+        return None
+    error = envelope.get("error")
+    detail = error if isinstance(error, dict) else {}
+    kind = detail.get("type") or detail.get("code") or error
+    trusted = kind in ("rate_limit", "rate_limit_error", "usage_limit", "usage_limit_reached")
+    failed = envelope.get("is_error") is True or envelope.get("type") == "error"
+    if not trusted and not failed:
+        return None
+    message = envelope.get("message")
+    if isinstance(message, dict):
+        message = "\n".join(part.get("text", "") for part in message.get("content", [])
+                            if isinstance(part, dict) and part.get("type") == "text")
+    reason = str(detail.get("message") or envelope.get("result") or message or "")
+    if not trusted and not re.search(
+            r"(?:you(?:'ve| have) (?:hit|reached) your (?:(?:usage|5-hour|weekly) )?limit|"
+            r"usage limit (?:reached|exceeded)|rate[ _-]limit(?:ed|_error| exceeded))",
+            reason, re.I):
+        return None
+    observed = time.time()
+    retry = None
+    quota = envelope.get("quotaLimits") or envelope.get("rateLimitInfo") or {}
+    for source in (detail, quota, envelope):
+        for key in ("retry_at", "retryAt", "resets_at", "reset_at", "resetAt", "resetsAt"):
+            retry = _reset_time(source.get(key), observed)
+            if retry is not None:
+                break
+        if retry is not None:
+            break
+        delay = source.get("retry_after", source.get("retryAfter"))
+        if type(delay) in (int, float) and math.isfinite(delay) and delay > 0:
+            retry = observed + delay
+            break
+    # The CLI prints a local wall-clock reset, with its explicit timezone.
+    match = re.search(r"resets?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([^)]+)\)", reason, re.I)
+    if retry is None and match:
+        try:
+            zone = ZoneInfo(match[4])
+            local = datetime.fromtimestamp(observed, zone)
+            hour = int(match[1]) % 12 + (12 if match[3].lower() == "pm" else 0)
+            reset = local.replace(hour=hour, minute=int(match[2] or 0), second=0, microsecond=0)
+            if reset <= local:
+                reset += timedelta(days=1)
+            retry = reset.timestamp()
+        except (ValueError, ZoneInfoNotFoundError):
+            pass
+    return RateLimited(reason or "공급자 사용 한도 갱신 대기", retry,
+                       detail.get("account") or envelope.get("account"),
+                       detail.get("kind") or quota.get("rateLimitType") or
+                       (str(kind) if trusted else "rate_limit"), observed)
+
+
 class BudgetExceeded(RuntimeError):
     """Not a model failure: never retry, salvage, or substitute another model."""
 
@@ -92,6 +182,8 @@ def check_budget():
         if _METER is not None and "tokenBudget" in _METER:
             if _METER.get("unmetered") or sum(_METER[k] for k in TOKEN_FIELDS) >= _METER["tokenBudget"]:
                 raise BudgetExceeded(_METER)
+        if _METER is not None and _METER.get("rateLimited"):
+            raise RateLimited(**_METER["rateLimited"])
 
 
 def _record(tag, now):
@@ -128,6 +220,36 @@ def add(envelope, resumed_from=None, tag="other"):
     증분인지는 claude 버전마다 달라, 비용과 같은 규칙으로 가른다 — 앞의 것보다
     크거나 같으면 누적으로 보고 차이만 더한다.
     """
+    limited = rate_limit(envelope)
+    if limited:
+        with _LOCK:
+            if _METER is not None:
+                _METER["rateLimited"] = limited.record()
+        # A rejected zero-token call is measured, not an unknown expenditure.
+        # Nonzero usage from a partially completed request still settles normally.
+        try:
+            now = spent(envelope)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            with _LOCK:
+                if _METER is not None:
+                    _record(tag, None)
+                    if "tokenBudget" in _METER:
+                        raise BudgetExceeded(_METER)
+            raise limited
+        with _LOCK:
+            if _METER is not None:
+                if any(now[k] < 0 for k in TOKEN_FIELDS):
+                    _record(tag, None)
+                    if "tokenBudget" in _METER:
+                        raise BudgetExceeded(_METER)
+                else:
+                    if resumed_from:
+                        before = spent(resumed_from)
+                        if before["cost_usd"] > 0 and now["cost_usd"] >= before["cost_usd"]:
+                            now = {k: max(0, now[k] - before[k]) for k in now}
+                    _record(tag, now)
+        check_budget()
+        raise limited
     if not envelope:
         _unmetered(tag)
         return

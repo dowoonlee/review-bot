@@ -1,6 +1,7 @@
 """처리 이력 — 같은 PR 을 같은 커밋으로 두 번 리뷰하지 않기 위한 지문."""
 import json
 import fcntl
+import math
 import os
 import threading
 import time
@@ -87,16 +88,40 @@ def key(repo, number):
     return "%s#%s" % (repo, number)
 
 
-def budget_hold(data, repo, number, sha, base, account, requested_at, limit):
-    """Automatic ticks cannot restart a spent budget for the same review request."""
+def budget_hold(data, repo, number, sha, base, account, requested_at, limit,
+                cfg=None, snapshot_path=None, now=None):
+    """Keep real budgets closed; provider holds require observed quota recovery."""
+    from datetime import datetime
+    from lib import pro_review
+
+    clock = time.time() if now is None else (now.timestamp() if isinstance(now, datetime) else now)
+    snapshot_path = snapshot_path or ((cfg or {}).get('review') or {}).get('usageSnapshots')
+
+    def recovered(after):
+        return (snapshot_path is not None and after is not None
+                and not pro_review.quota_reason(snapshot_path, now=clock, after=after))
     prior = data.get(key(repo, number)) or {}
     if not prior.get('pending') or prior.get('sha') != sha:
         return None
     if requested_at and prior.get('requestedAt') != requested_at:
         return None
     for reason in (prior.get('decision') or {}).get('reasons', []):
-        if (reason.get('code') == 'TOKEN_BUDGET' and reason.get('limit') == limit
-                and reason.get('account') == account and reason.get('base') == base):
+        if reason.get('account') != account or reason.get('base') != base:
+            continue
+        code = reason.get('code')
+        if code == 'PROVIDER_RATE_LIMIT':
+            observed = reason.get('observedAt')
+            retry = reason.get('retryAt')
+            if type(observed) not in (int, float) or not math.isfinite(observed):
+                return reason['message']
+            explicit_reset = type(retry) in (int, float) and math.isfinite(retry)
+            retry = retry if explicit_reset else observed + 300
+            recovery_after = max(observed, retry) if explicit_reset else observed
+            if clock < retry or not recovered(recovery_after):
+                return reason['message']
+        elif code in ('TOKEN_BUDGET', 'TOKEN_METERING_UNKNOWN') and reason.get('limit') == limit:
+            # Healthy provider telemetry cannot establish what an unmetered call
+            # spent, including legacy records that lack provider-error provenance.
             return reason['message']
     return None
 

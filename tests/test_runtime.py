@@ -63,6 +63,49 @@ class RejectedPlanTests(unittest.TestCase):
         self.assertEqual(failed['status'], 'failed')
         self.assertTrue(runtime.approval_block(dict(GOOD, tests=[failed])))
 
+    def test_infrastructure_on_base_cannot_hide_head_product_failure(self):
+        for kind in ('plan', 'infrastructure', 'environment'):
+            with self.subTest(kind=kind):
+                head = dict(status='failed', command='pytest test_a.py', cases=[
+                    dict(id='a::test', status='failed', message='AssertionError: incorrect value', failure='head')])
+                base = dict(status='failed', command=head['command'], failureKind=kind, cases=[
+                    dict(id='a::test', status='failed', message='fixture did not start', failure='base')])
+                runtime.compare_cases(head, base)
+                self.assertEqual(head['status'], 'failed')
+                self.assertEqual(head['cases'][0]['status'], 'failed')
+
+    def test_junit_preserves_fixture_traceback_for_generated_probe_attribution(self):
+        from lib import validation
+        source = ('async def seed(connection):\n'
+                  '    await connection.execute(text("INSERT INTO members VALUES (true)"))\n')
+        command = "cat > tests/test_zz_review_active_count_pg.py <<'PY'\n" + source + 'PY\npytest tests'
+        cases = runtime.parse_junit(b'''<testsuite tests="1" errors="1"><testcase
+            classname="tests.test_zz_review_active_count_pg" name="test_count"><error
+            message="IntegrityError: row violates check constraint enabled_cancelled">tests/test_zz_review_active_count_pg.py:2: in seed
+/opt/review-python/lib/site-packages/sqlalchemy/engine.py:90: in execute</error></testcase></testsuite>''')
+        result = dict(status='failed', command=command, cases=cases)
+        self.assertEqual(cases[0]['failurePhase'], 'setup')
+        self.assertEqual(validation.failure_kind(result), 'plan')
+        cases[0]['message'] = 'AssertionError: expected cancelled users excluded'
+        self.assertEqual(validation.failure_kind(result), 'test')
+
+    def test_judge_evidence_keeps_probe_attribution_and_environment_kind(self):
+        source = ('async def seed(connection):\n'
+                  '    await connection.execute(text("INSERT INTO members VALUES (true)"))\n')
+        command = "cat > tests/test_zz_review_active_count_pg.py <<'PY'\n" + source + 'PY\npytest tests'
+        test = dict(status='failed', command=command, cases=[dict(
+            id='probe::test', status='failed', failurePhase='setup',
+            message='IntegrityError: row violates check constraint "ck"',
+            traceback='tests/test_zz_review_active_count_pg.py:2: in seed\n')])
+        evidence = {'tests': [test, dict(status='failed', exitCode=137, output='Killed', failureKind='test')]}
+        compact = runtime._prompt_evidence(evidence)
+        self.assertEqual(compact['tests'][0]['failureKind'], 'plan')
+        self.assertTrue(compact['tests'][0]['generatedProbes'][0]['sourceSha256'])
+        case = compact['tests'][0]['cases'][0]
+        self.assertEqual(case['failurePhase'], 'setup')
+        self.assertEqual(case['probeFailure']['path'], 'tests/test_zz_review_active_count_pg.py')
+        self.assertEqual(compact['tests'][1]['failureKind'], 'infrastructure')
+
     def test_generated_probe_is_removed_after_a_failed_test(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -387,8 +430,8 @@ class BaselineTests(unittest.TestCase):
             {'name': 'new', 'command': 'npm run new', 'status': 'failed', 'baseline': {'exitCode': 0}}],
             baseline={'status': 'complete', 'sha': 'base0123456789', 'tests': [{}, {}]})
         text = body({'findings': [], 'runtime': evidence, 'summary': ''}, [], [], None)
-        self.assertIn('이 PR 탓이 아님', text)
-        self.assertIn('이 PR 이 깨뜨림', text)
+        self.assertIn('같은 케이스가 base 에서도 실패, 원인 대조 필요', text)
+        self.assertIn('base 에서는 통과, 회귀 확인 필요', text)
         self.assertNotIn('base 에서도 실패하는 테스트', text)
         self.assertIn('base `base012345` 에서 실패한 명령 2개', text)
 
