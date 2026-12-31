@@ -125,6 +125,19 @@ class QueueCommandTests(QueueTests):
         self.assertEqual(self.order(), [('o/r', 7), ('o/r', 8)])
         self.assertEqual(queue.first()['options'], {'full': True})
 
+    def test_recorded_only_reassessment_survives_queue_without_enabling_execution(self):
+        with mock.patch.object(store, 'acquire_lock', return_value=False):
+            self.bot['cmd_review'](self.args(7, reassess=True, recorded_only=True), CFG)
+        self.assertEqual(queue.first()['options'], {'reassess': True, 'recordedOnly': True})
+        with mock.patch.dict(self.globals, {'process_pr': mock.Mock(return_value={'skipped': 'test'})}):
+            self.bot['_drain_queue'](CFG, {}, {})
+            self.assertTrue(self.globals['process_pr'].call_args.args[0]['_recordedOnly'])
+
+    def test_recorded_only_requires_explicit_reassessment(self):
+        with self.assertRaisesRegex(SystemExit, '--reassess'):
+            self.bot['cmd_review'](self.args(7, recorded_only=True), CFG)
+        self.assertFalse(queue.pending())
+
     def test_fresh_decision_survives_queue(self):
         with mock.patch.object(store, 'acquire_lock', return_value=False):
             self.bot['cmd_review'](self.args(7, reassess=True), CFG)

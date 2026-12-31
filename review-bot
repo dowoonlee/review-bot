@@ -1052,7 +1052,12 @@ def _process_pr(pr, cfg, state, force, mcp, force_size, rejudge, full, *, result
                     result['evidenceRefresh'] = {'sourceHead': cached['identity']['head'],
                                                 'sourceReview': cached['identity']['review'],
                                                 'executionRequired': needs_execution}
-                    _log("  실행 근거 정책 재평가 — %s" % ("미완료 검증만 이어서 실행" if needs_execution else "기록된 실행 재사용 · 모델 재계획 없음"))
+                    if pr.get('_recordedOnly'):
+                        result['evidenceRefresh']['recordedOnly'] = True
+                        _log("  저장 근거만 재판정 — 실패·미실행은 보존하고 실행 검증은 다시 돌리지 않습니다")
+                        needs_execution = False
+                    else:
+                        _log("  실행 근거 정책 재평가 — %s" % ("미완료 검증만 이어서 실행" if needs_execution else "기록된 실행 재사용 · 모델 재계획 없음"))
                     if needs_execution:
                         environment = preflight.check(runtime_cfg, store.STATE_DIR)
                         if not environment['ok']:
@@ -2551,6 +2556,8 @@ def _review_requested(cfg, repo, number, options, state, shared):
             return "failed", None
         if options.get("reassess"):
             pr["_freshDecision"] = True
+            if options.get("recordedOnly"):
+                pr["_recordedOnly"] = True
         if intent:
             _log("사용자가 초안을 %s(으)로 바꿔 두었습니다 — 그 방향으로 다시 리뷰합니다"
                  % drafts_mod.LABEL.get(intent, intent))
@@ -2659,8 +2666,11 @@ def cmd_review(args, cfg):
         _log('업데이트가 예약되어 있습니다. 적용 완료 후 리뷰를 다시 실행하세요.')
         return 1
     repo, number = _parse_target(args.target)
+    if getattr(args, "recorded_only", False) and not getattr(args, "reassess", False):
+        raise SystemExit("--recorded-only 는 --reassess 와 함께 사용하세요")
     options = {"rejudge": bool(getattr(args, "rejudge", False)),
                "reassess": bool(getattr(args, "reassess", False)),
+               "recordedOnly": bool(getattr(args, "recorded_only", False)),
                "agents": getattr(args, "agents", None), "note": getattr(args, "note", None),
                "forceSize": bool(getattr(args, "force_size", False)),
                "full": bool(getattr(args, "full", False))}
@@ -3807,6 +3817,7 @@ def main():
     retry.add_argument("--full", action="store_true", help="직전 리뷰를 이어받지 않고 모든 파일을 다시 검토")
     retry.add_argument("--reassess", action="store_true", help="완료된 코드 리뷰 유지 · 실행 근거 정책 재평가와 필요한 검증만 갱신 · 새 판정은 초안 저장 (재사용 불가 시 중단)")
     retry.add_argument("--rejudge", action="store_true", help="동일 base/head의 코드 검토를 재사용하고 누락 검증·판정만 갱신")
+    r.add_argument("--recorded-only", action="store_true", help="--reassess 전용: 저장된 실행 근거만 판정하며 테스트·브라우저·계획을 재실행하지 않음")
     r.add_argument("--agents", help="이번만 이 리뷰어들로 (쉼표 구분). 빠진 관점만 보완할 때")
     r.add_argument("--note", help="요약 본문 맨 위에 실을 안내 — 왜 또 리뷰가 올라왔는지")
     r.add_argument("--force-size", action="store_true",

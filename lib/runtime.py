@@ -504,7 +504,7 @@ def _execute_test(container, spec, cfg, environment=None):
     command = _with_probe_cleanup(spec['command'])
     result = container.shell(command, cfg.get('testTimeoutSec', 900), check=False, environment=environment or None,
                              stage='테스트: ' + spec.get('name', ''))
-    result.update({k: spec[k] for k in ('id', 'name', 'command', 'required', 'requiredCases', 'scopeReason', 'report', 'requires', 'covers', 'impactCases', 'scopeChecks', 'artifactPaths') if k in spec})
+    result.update(validation._test_spec(spec))
     report = spec.get('report')
     if report:
         destination = container.directory / ('junit-' + uuid.uuid4().hex + '.xml')
@@ -2570,8 +2570,14 @@ def _execution_config(cfg):
 def _same_check(spec, result):
     # An id names an obligation, not an executable. A repaired command must really run.
     fields = ('command', 'report', 'image', 'covers', 'impactCases', 'scopeChecks',
-              'artifactPaths', 'nativeArtifact', 'ciChecks', 'ciReason', 'requires')
+              'artifactPaths', 'nativeArtifact', 'requires')
     if any(spec.get(key) != result.get(key) for key in fields):
+        return False
+    # Older local outcomes omitted empty CI routing annotations. Missing and empty
+    # mean no CI replacement, not a different executable. Nonempty mappings still
+    # have to match; a changed command or required scope is never normalized away.
+    if ((spec.get('ciChecks') or []) != (result.get('ciChecks') or [])
+            or (spec.get('ciReason') or '') != (result.get('ciReason') or '')):
         return False
     if spec.get('required', True) != result.get('required', True):
         return False

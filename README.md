@@ -625,6 +625,7 @@ Apple Development. 그 뒤 `./build.sh` 를 다시 돌리면 그 신원을 알�
 | `review-bot review … --full` | 직전 리뷰를 이어받지 않고 모든 파일을 다시 검토 |
 | `review-bot review … --rejudge` | 완료한 검토를 이어서 실행하고 실패·누락된 검증을 재시도한다. 근거가 같으면 판정도 재사용한다. |
 | `review-bot review … --reassess` | 완료된 코드 리뷰를 유지하고 실행 근거·필요한 검증·최종 판정만 갱신한다. 초안만 저장하며, 재사용 불가 시 중단한다. |
+| `review-bot review … --reassess --recorded-only` | 테스트·브라우저·계획을 재실행하지 않고 저장된 근거만으로 새 판정 초안을 만든다. 실패·미실행은 그대로 보고한다. |
 | `review-bot review … --force-size` | 크기 상한을 무시하고 리뷰. 승인 제한은 그대로 |
 | `review-bot pause [사유]` / `resume` | 자동 리뷰 정지 / 재개 |
 

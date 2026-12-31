@@ -27,6 +27,29 @@ class RuntimeRefreshTests(unittest.TestCase):
                 'visualApplicable': visual, 'changedFiles': [],
                 'executionConfig': runtime._execution_config(self.cfg), 'limitations': []}
 
+    def test_empty_ci_annotations_do_not_discard_recorded_local_outcomes(self):
+        for status in ('passed', 'baseline', 'failed', 'not_run'):
+            with self.subTest(status=status):
+                prior = self.evidence(dict(id='unit', name='unit', command='pytest test_unit.py', status=status))
+                prior['plan']['tests'][0].update(ciChecks=[], ciReason='')
+                updated = runtime.refresh_ci(prior, self.meta)
+                self.assertEqual(updated['tests'][0]['status'], status)
+        prior['plan']['tests'][0]['ciChecks'] = ['different-ci']
+        self.assertEqual(runtime.refresh_ci(prior, self.meta)['tests'][0]['status'], 'not_run')
+
+    def test_executed_result_preserves_ci_mapping_for_later_identity_checks(self):
+        from types import SimpleNamespace
+        spec = dict(id='unit', name='unit', command='pytest test_unit.py', required=True,
+                    ciChecks=['unit-ci'], ciReason='same behavior')
+        with tempfile.TemporaryDirectory() as directory:
+            container = SimpleNamespace(environment={}, directory=directory,
+                                        shell=mock.Mock(return_value=dict(status='passed', exitCode=0, output='ok')))
+            result = runtime._execute_test(container, spec, {})
+        self.assertEqual(result['ciChecks'], spec['ciChecks'])
+        self.assertEqual(result['ciReason'], spec['ciReason'])
+        self.assertTrue(runtime._same_check(spec, result))
+        self.assertFalse(runtime._same_check(dict(spec, command='pytest different.py'), result))
+
     def test_completed_facts_need_no_execution_or_paid_plan(self):
         prior = self.evidence(dict(id='unit', name='unit', command='pytest test_unit.py', status='passed'))
         before = copy.deepcopy(prior)

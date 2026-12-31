@@ -71,6 +71,23 @@ class EvidenceRefreshProcessTests(unittest.TestCase):
         self.assertFalse(result['cache']['runtime'])
         self.post.assert_not_called()
 
+    def test_recorded_only_preserves_validation_gaps_without_running_any_execution(self):
+        self.completed()
+        previous = dict(copy.deepcopy(approval.GOOD), tests=[
+            {'id': 'types', 'name': 'type-check', 'command': 'pnpm type-check',
+             'required': True, 'status': 'not_run', 'failureKind': 'infrastructure'}])
+        self.refresh.return_value = (previous, True)
+        result = self.bot['process_pr']({'repo': 'o/r', 'number': 1,
+                                       '_freshDecision': True, '_recordedOnly': True},
+                                      self.cfg, {}, force=True, rejudge=True)
+        self.review.assert_not_called()
+        self.verifier.assert_not_called()
+        self.execution.assert_not_called()
+        self.assertEqual(result['event'], 'COMMENT')
+        self.assertTrue(result['evidenceRefresh']['executionRequired'])
+        self.assertTrue(result['evidenceRefresh']['recordedOnly'])
+        self.post.assert_not_called()
+
     def test_new_head_is_rejected_without_full_review_or_touching_the_existing_draft(self):
         self.completed()
         self.meta['headRefOid'] = 'new-head'
